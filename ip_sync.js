@@ -27,12 +27,17 @@ const {
   loadEnvFromQingLongConfigIfNeeded,
   findBinaryRecursive,
   findFileUpwards,
+  resolveLocalFilePath,
+  httpGetText,
   sendNotification,
   cidrToIps,
   expandCidrs,
   extractValidIpv4Candidates,
   normalizeIpv4Candidate,
   spawnWithCleanOutput,
+  createProcessLock,
+  formatError,
+  sleep,
 } = require("./utils/shared");
 
 function getSyncDataPaths(dataRootDir = resolveDataDir()) {
@@ -45,6 +50,7 @@ function getSyncDataPaths(dataRootDir = resolveDataDir()) {
     gistIdStateFile: path.join(dataDir, "gist_id.txt"),
     inputFilePath: path.join(dataDir, "ips.txt"),
     resultCsvPath: path.join(dataDir, "result.csv"),
+    lockFile: path.join(dataDir, "ip_sync.lock"),
   };
 }
 
@@ -430,15 +436,25 @@ function buildS3PutObjectRequest(config, content, now = new Date()) {
   };
 }
 
-function uploadS3Request(request) {
+function uploadS3Request(request, timeoutMs = 20000) {
   const transport = request.protocol === "http:" ? http : https;
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
     const req = transport.request(
       {
         hostname: request.hostname,
         port: request.port || undefined,
         method: request.method,
         path: request.path,
+        timeout: timeoutMs,
         headers: request.headers,
       },
       (res) => {
@@ -449,14 +465,25 @@ function uploadS3Request(request) {
         });
         res.on("end", () => {
           if (res.statusCode >= 200 && res.statusCode < 300) {
-            resolve({ statusCode: res.statusCode, body: raw });
+            done(null, { statusCode: res.statusCode, body: raw });
             return;
           }
-          reject(new Error(`HTTP ${res.statusCode}${raw ? ` ${raw}` : ""}`));
+          done(new Error(`HTTP ${res.statusCode}${raw ? ` ${raw}` : ""}`));
         });
+        res.on("error", (err) => done(new Error(formatError(err))));
       },
     );
-    req.on("error", reject);
+
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(new Error(`S3 上传超时 (${timeoutMs}ms)`));
+    }, timeoutMs + 1000);
+
+    req.on("timeout", () => {
+      req.destroy();
+      done(new Error(`S3 连接超时 (${timeoutMs}ms)`));
+    });
+    req.on("error", (err) => done(new Error(formatError(err))));
     req.write(request.body);
     req.end();
   });
@@ -522,6 +549,9 @@ function parseRuntimeConfig(env) {
       "CFST_SELECT_LATENCY_TEST_CONCURRENCY",
       200,
     ),
+    IP_SYNC_PROBE_CONCURRENCY: parseOptionalPositiveIntegerEnv(
+      env.IP_SYNC_PROBE_CONCURRENCY,
+    ),
     IP_SYNC_DOWNLOAD_SPEED_THRESHOLD_MBPS: resolvePositiveFloatEnvWithFallback(
       env,
       "IP_SYNC_DOWNLOAD_SPEED_THRESHOLD_MBPS",
@@ -557,51 +587,25 @@ function parseIpsFromText(text) {
   );
 }
 
-function fetchIpsFromUrl(url, options = {}) {
+async function fetchIpsFromUrl(url, options = {}) {
   const maxAttempts = Math.max(1, options.retries ?? 1);
   const retryDelayMs = options.retryDelayMs ?? 2000;
-
-  return new Promise((resolve) => {
-    const client = url.startsWith("https") ? https : http;
-
-    function attempt(tryIndex) {
-      client
-        .get(url, { timeout: 10000 }, (res) => {
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            console.warn(
-              `  ⚠️ 获取 ${url} 失败，HTTP ${res.statusCode} (${tryIndex}/${maxAttempts})`,
-            );
-            scheduleRetry(tryIndex);
-            return;
-          }
-          let data = "";
-          res.on("data", (chunk) => (data += chunk));
-          res.on("end", () => {
-            const ips = parseIpsFromText(data);
-            console.log(
-              `   ✅ 远程 URL: ${url} -> ${ips.length} 个 IP (${tryIndex}/${maxAttempts})`,
-            );
-            resolve(ips);
-          });
-        })
-        .on("error", (e) => {
-          console.warn(
-            `  ⚠️ 获取 ${url} 出错: ${e.message} (${tryIndex}/${maxAttempts})`,
-          );
-          scheduleRetry(tryIndex);
-        });
-    }
-
-    function scheduleRetry(tryIndex) {
-      if (tryIndex < maxAttempts) {
-        setTimeout(() => attempt(tryIndex + 1), retryDelayMs);
-        return;
-      }
-      resolve([]);
-    }
-
-    attempt(1);
-  });
+  try {
+    const data = await httpGetText(url, {
+      timeoutMs: options.timeoutMs ?? 12000,
+      retries: maxAttempts,
+      retryDelayMs,
+      onRetry: (attempt, total, err) => {
+        console.warn(`  ⚠️ 获取 ${url} 失败: ${formatError(err)} (${attempt}/${total})`);
+      },
+    });
+    const ips = parseIpsFromText(data);
+    console.log(`   ✅ 远程 URL: ${url} -> ${ips.length} 个 IP`);
+    return ips;
+  } catch (err) {
+    console.warn(`  ⚠️ 获取 ${url} 失败: ${formatError(err)} (${maxAttempts}/${maxAttempts})`);
+    return [];
+  }
 }
 
 function readIpsFromLocalFile(filePath, options = {}) {
@@ -654,6 +658,8 @@ function isProbablyLocalPath(item) {
 }
 
 function resolvePoolFilePath(item) {
+  const resolved = resolveLocalFilePath(item, __dirname);
+  if (resolved) return resolved;
   if (item.startsWith("file://")) return item.slice("file://".length);
   return path.isAbsolute(item) ? item : path.resolve(__dirname, item);
 }
@@ -717,14 +723,15 @@ function findExistingCfstBinary(startDir = __dirname) {
 }
 
 function parseCfstCsvResults(csvPath) {
+  if (!fs.existsSync(csvPath)) return [];
   const data = fs.readFileSync(csvPath, "utf8");
-  const lines = data.split("\n").filter(Boolean);
+  const lines = data.split(/\r?\n/).filter((l) => l.trim() !== "");
   return lines
     .slice(1)
     .map((line) => {
       const cols = line.split(",");
       return {
-        ip: cols[0],
+        ip: (cols[0] || "").trim(),
         speed: parseFloat(cols[5]),
       };
     })
@@ -740,6 +747,8 @@ async function defaultRunCfst({
   const args = [
     "-f",
     inputFilePath,
+    "-o",
+    resultCsvPath,
     "-tl",
     String(config.IP_SYNC_LATENCY_THRESHOLD),
     "-sl",
@@ -758,19 +767,29 @@ async function defaultRunCfst({
 
   const exitCode = await spawnWithCleanOutput(cfstBinaryPath, args, {
     cwd: path.dirname(resultCsvPath),
+    timeoutMs: 15 * 60 * 1000,
   });
-  if (exitCode !== 0)
+  if (exitCode !== 0 && !fs.existsSync(resultCsvPath))
     throw new Error(`CloudflareST exited with code ${exitCode}`);
 }
 
 function testIp(ip) {
   return new Promise((resolve) => {
     const start = Date.now();
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(result);
+    };
+
     const options = {
       hostname: ip,
       port: 443,
       path: "/cdn-cgi/trace",
       method: "GET",
+      servername: "cloudflare.com",
       headers: { Host: "cloudflare.com" },
       timeout: TEST_TIMEOUT,
       rejectUnauthorized: false,
@@ -779,34 +798,58 @@ function testIp(ip) {
     const req = https.get(options, (res) => {
       let body = "";
       res.setEncoding("utf8");
-      res.on("data", (chunk) => (body += chunk));
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 8192) {
+          res.destroy();
+          done({ ip, success: false, reason: "response too large" });
+        }
+      });
       res.on("end", () => {
         const latency = Date.now() - start;
         if (res.statusCode === 200 && body.includes("fl="))
-          resolve({ ip, latency, success: true });
-        else resolve({ ip, success: false });
+          done({ ip, latency, success: true });
+        else done({ ip, success: false, reason: `HTTP ${res.statusCode}` });
+      });
+      res.on("error", (e) => {
+        done({ ip, success: false, reason: formatError(e) });
       });
     });
 
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done({ ip, success: false, reason: "timeout" });
+    }, TEST_TIMEOUT + 300);
+
     req.on("timeout", () => {
       req.destroy();
-      resolve({ ip, success: false, reason: "timeout" });
+      done({ ip, success: false, reason: "timeout" });
     });
 
     req.on("error", (e) => {
-      resolve({ ip, success: false, reason: e.message });
+      done({ ip, success: false, reason: formatError(e) });
     });
   });
 }
 
-async function cfApiRequest(method, apiPath, data = null) {
+function cfApiRequestOnce(method, apiPath, data = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
     const { CF_API_TOKEN } = loadRuntimeConfig();
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
     const options = {
       hostname: "api.cloudflare.com",
       port: 443,
       path: `/client/v4${apiPath}`,
       method: method,
+      timeout: timeoutMs,
       headers: {
         Authorization: `Bearer ${CF_API_TOKEN}`,
         "Content-Type": "application/json",
@@ -819,21 +862,52 @@ async function cfApiRequest(method, apiPath, data = null) {
       res.on("end", () => {
         try {
           const json = JSON.parse(body);
-          if (json.success) resolve(json.result);
+          if (json.success) done(null, json.result);
           else {
             const detail = formatCfApiError(json);
-            reject(new Error(detail));
+            const err = new Error(detail);
+            err.statusCode = res.statusCode;
+            done(err);
           }
         } catch (e) {
-          reject(new Error(`解析响应失败: ${e.message}`));
+          const err = new Error(`解析响应失败: ${e.message} (HTTP ${res.statusCode})`);
+          err.statusCode = res.statusCode;
+          done(err);
         }
       });
+      res.on("error", (err) => done(new Error(formatError(err))));
     });
 
-    req.on("error", reject);
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(new Error(`Cloudflare API 请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs + 1000);
+
+    req.on("timeout", () => {
+      req.destroy();
+      done(new Error(`Cloudflare API 连接超时 (${timeoutMs}ms)`));
+    });
+    req.on("error", (err) => done(new Error(formatError(err))));
     if (data) req.write(JSON.stringify(data));
     req.end();
   });
+}
+
+async function cfApiRequest(method, apiPath, data = null) {
+  const maxAttempts = method === "GET" ? 3 : 2;
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await cfApiRequestOnce(method, apiPath, data);
+    } catch (err) {
+      lastErr = err;
+      const retryable = !err.statusCode || err.statusCode >= 500 || err.statusCode === 429;
+      if (!retryable || attempt >= maxAttempts) throw err;
+      console.warn(`⚠️ Cloudflare API (${method}) 第 ${attempt} 次失败: ${formatError(err)}，2s 后重试...`);
+      await sleep(2000);
+    }
+  }
+  throw lastErr;
 }
 
 function formatCfApiError(json) {
@@ -851,13 +925,23 @@ function formatCfApiError(json) {
   return "Cloudflare API 请求失败 (success=false)";
 }
 
-function githubApiRequest(method, apiPath, token, data = null) {
+function githubApiRequest(method, apiPath, token, data = null, timeoutMs = 15000) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
     const options = {
       hostname: "api.github.com",
       port: 443,
       path: apiPath,
       method,
+      timeout: timeoutMs,
       headers: {
         Authorization: `Bearer ${token}`,
         Accept: "application/vnd.github+json",
@@ -873,16 +957,26 @@ function githubApiRequest(method, apiPath, token, data = null) {
       res.on("end", () => {
         try {
           const json = body ? JSON.parse(body) : {};
-          if (res.statusCode >= 200 && res.statusCode < 300) resolve(json);
+          if (res.statusCode >= 200 && res.statusCode < 300) done(null, json);
           else
-            reject(new Error(json.message || `GitHub API ${res.statusCode}`));
+            done(new Error(json.message || `GitHub API ${res.statusCode}`));
         } catch (e) {
-          reject(new Error(`解析 GitHub 响应失败: ${e.message}`));
+          done(new Error(`解析 GitHub 响应失败: ${e.message}`));
         }
       });
+      res.on("error", (err) => done(new Error(formatError(err))));
     });
 
-    req.on("error", reject);
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(new Error(`GitHub API 请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs + 1000);
+
+    req.on("timeout", () => {
+      req.destroy();
+      done(new Error(`GitHub API 连接超时 (${timeoutMs}ms)`));
+    });
+    req.on("error", (err) => done(new Error(formatError(err))));
     if (data) req.write(JSON.stringify(data));
     req.end();
   });
@@ -998,13 +1092,19 @@ async function mapWithConcurrencyLimit(items, concurrency, iteratee) {
   return results;
 }
 
+function resolveEffectiveNodeProbeConcurrency(config) {
+  if (
+    Number.isInteger(config.IP_SYNC_PROBE_CONCURRENCY) &&
+    config.IP_SYNC_PROBE_CONCURRENCY > 0
+  ) {
+    return config.IP_SYNC_PROBE_CONCURRENCY;
+  }
+  return Math.min(getProbeConcurrency(config), 50);
+}
+
 async function selectIpsByLatency(poolIps, config, deps = {}) {
   const probe = deps.testIp || testIp;
-  const probeConcurrency =
-    Number.isInteger(config.IP_SYNC_LATENCY_TEST_CONCURRENCY) &&
-    config.IP_SYNC_LATENCY_TEST_CONCURRENCY > 0
-      ? config.IP_SYNC_LATENCY_TEST_CONCURRENCY
-      : 200;
+  const probeConcurrency = resolveEffectiveNodeProbeConcurrency(config);
   const results = await mapWithConcurrencyLimit(
     poolIps,
     probeConcurrency,
@@ -1101,7 +1201,7 @@ function buildStableSelectionBase(fields) {
 async function selectIpsByStable(poolStr, config, deps = {}) {
   const loadPool = deps.parseIpPool || parseIpPool;
   const probe = deps.testIp || testIp;
-  const probeConcurrency = getProbeConcurrency(config);
+  const probeConcurrency = resolveEffectiveNodeProbeConcurrency(config);
 
   console.log(
     "ℹ️ 稳定模式: 加载 CF_IP_POOL（远程 URL 最多重试 3 次）...",
@@ -1242,11 +1342,7 @@ function getSpeedModeCandidateCount(maxIps) {
 
 async function selectIpsBySpeed(poolIps, config, deps = {}) {
   const probe = deps.testIp || testIp;
-  const probeConcurrency =
-    Number.isInteger(config.IP_SYNC_LATENCY_TEST_CONCURRENCY) &&
-    config.IP_SYNC_LATENCY_TEST_CONCURRENCY > 0
-      ? config.IP_SYNC_LATENCY_TEST_CONCURRENCY
-      : 200;
+  const probeConcurrency = resolveEffectiveNodeProbeConcurrency(config);
   const probeResults = await mapWithConcurrencyLimit(
     poolIps,
     probeConcurrency,
@@ -1306,6 +1402,7 @@ async function applyDnsChanges({
 
   let successfulChangeCount = 0;
   let failedChangeCount = 0;
+  let addedSuccessCount = 0;
 
   for (const ip of toAdd) {
     console.log(`➕ 正在新增解析: ${ip} ...`);
@@ -1318,24 +1415,34 @@ async function applyDnsChanges({
         ttl: 60,
       });
       successfulChangeCount++;
+      addedSuccessCount++;
     } catch (e) {
       failedChangeCount++;
-      console.error(`❌ 添加失败: ${e.message}`);
+      console.error(`❌ 添加失败: ${formatError(e)}`);
     }
   }
 
-  for (const record of toDelete) {
-    console.log(`🗑️ 正在移除记录: ${record.content} ...`);
-    try {
-      await apiRequest(
-        "DELETE",
-        `/zones/${zoneId}/dns_records/${record.id}`,
-        null,
-      );
-      successfulChangeCount++;
-    } catch (e) {
-      failedChangeCount++;
-      console.error(`❌ 删除失败: ${e.message}`);
+  // 安全保护：若无在岗保留 IP 且新增全部失败，禁止删除旧记录以防域名解析被清空断网
+  const retainedCount = currentRecords.length - toDelete.length;
+  if (retainedCount + addedSuccessCount === 0 && toDelete.length > 0) {
+    console.error(
+      `🚫 安全拦截: 新增 ${toAdd.length} 条记录全部失败且无保留在岗 IP，已跳过删除 ${toDelete.length} 条旧记录以防止域名失联！`,
+    );
+    failedChangeCount += toDelete.length;
+  } else {
+    for (const record of toDelete) {
+      console.log(`🗑️ 正在移除记录: ${record.content} ...`);
+      try {
+        await apiRequest(
+          "DELETE",
+          `/zones/${zoneId}/dns_records/${record.id}`,
+          null,
+        );
+        successfulChangeCount++;
+      } catch (e) {
+        failedChangeCount++;
+        console.error(`❌ 删除失败: ${formatError(e)}`);
+      }
     }
   }
 
@@ -1352,7 +1459,7 @@ async function applyDnsChanges({
 async function fetchCurrentDnsRecords(config, apiRequest = cfApiRequest) {
   return apiRequest(
     "GET",
-    `/zones/${config.CF_ZONE_ID}/dns_records?name=${config.CF_DOMAIN}&type=A`,
+    `/zones/${encodeURIComponent(config.CF_ZONE_ID)}/dns_records?name=${encodeURIComponent(config.CF_DOMAIN)}&type=A`,
   );
 }
 
@@ -1524,7 +1631,7 @@ async function runSync(config = loadRuntimeConfig(), deps = {}) {
   const finalHealthyIps = selection.finalHealthyIps;
 
   if (finalHealthyIps.length === 0) {
-    await notify("⚠️ CF IP 同步报警", "候选池中没有可用 IP。");
+    await notify("CF IP同步报警", `域名 ${config.CF_DOMAIN || "(未配置)"} 候选池中没有可用 IP，已保留原有解析记录。`);
     return {
       poolIps,
       selection,
@@ -1538,14 +1645,13 @@ async function runSync(config = loadRuntimeConfig(), deps = {}) {
     finalHealthyIps.length <= config.NOTIFY_THRESHOLD
   ) {
     await notify(
-      "⚠️ CF IP 池告急",
-      `当前仅剩 ${finalHealthyIps.length} 个可用 IP（目标: ${config.MAX_IPS}）。`,
+      "CF IP池告急",
+      `域名 ${config.CF_DOMAIN || "(未配置)"} 当前仅剩 ${finalHealthyIps.length} 个可用 IP（目标: ${config.MAX_IPS}，告警阈值: ${config.NOTIFY_THRESHOLD}），请及时补充 IP 池。`,
     );
   }
 
-  writeServingIpsFile(finalHealthyIps, syncDataPaths.servingIpsFile);
-
   if (selection.skipDnsUpdate) {
+    writeServingIpsFile(finalHealthyIps, syncDataPaths.servingIpsFile);
     console.log("ℹ️ 稳定模式: 最终 IP 与 Cloudflare DNS 一致，跳过 DNS 同步");
     const outputs = buildOutputStates(config);
     const gistMissing = outputs.gist.missingConfig;
@@ -1603,17 +1709,37 @@ async function runSync(config = loadRuntimeConfig(), deps = {}) {
   }
 
   const outputs = await writeOutputs(config, finalHealthyIps, deps);
+  // 仅在 DNS 未启用或全部成功更新后才回写 serving_ips.txt，防止失败时污染本地缓存导致下次误跳过更新
+  const dnsHealthy =
+    !outputs.dns.triggered ||
+    (!outputs.dns.error &&
+      outputs.dns.result &&
+      outputs.dns.result.failedChangeCount === 0);
+  if (dnsHealthy) {
+    writeServingIpsFile(finalHealthyIps, syncDataPaths.servingIpsFile);
+  } else {
+    console.warn("⚠️ DNS 更新未完全成功，暂不更新 serving_ips.txt，下次运行将自动重试。");
+  }
   return { poolIps, selection, finalHealthyIps, outputs };
 }
 
 async function main() {
-  const config = loadRuntimeConfig();
-  console.log("\n🚀 开始执行 Cloudflare IP 同步...");
-  console.log(`数据目录: ${DATA_DIR}`);
-  console.log(`输出模式: ${config.IP_UPDATE_MODE}`);
+  const lock = createProcessLock(SYNC_DATA_PATHS.lockFile, 30 * 60 * 1000);
+  if (!lock.acquire()) {
+    return;
+  }
 
-  const result = await runSync(config);
-  console.log(formatSelectionOutput(result.selection));
+  try {
+    const config = loadRuntimeConfig();
+    console.log(`\n🚀 开始执行 Cloudflare IP 同步... (${new Date().toLocaleString()})`);
+    console.log(`数据目录: ${DATA_DIR}`);
+    console.log(`输出模式: ${config.IP_UPDATE_MODE}`);
+
+    const result = await runSync(config);
+    console.log(formatSelectionOutput(result.selection));
+  } finally {
+    lock.release();
+  }
 }
 
 module.exports = {
@@ -1659,10 +1785,11 @@ module.exports = {
 };
 
 if (require.main === module) {
-  main().catch((err) => {
-    const detail = err?.message || String(err) || "未知错误";
+  main().catch(async (err) => {
+    const detail = formatError(err);
     console.error(`\n❌ 脚本全局错误: ${detail}`);
     if (err?.stack) console.error(err.stack);
-    sendNotification("❌ CF IP 同步脚本崩溃", detail);
+    await sendNotification("CF IP同步异常", `脚本执行异常: ${detail}`);
+    process.exitCode = 1;
   });
 }

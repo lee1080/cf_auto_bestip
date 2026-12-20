@@ -4,10 +4,211 @@
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
+const https = require('https');
+const { spawn, execFile } = require('child_process');
 
-// --- Directory & config loading ---
+// --- Constants ---
 
 const PROJECT_ROOT = path.resolve(__dirname, '..');
+const DEFAULT_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const MAX_REDIRECTS = 5;
+const DEFAULT_LOCK_STALE_MS = 2 * 60 * 60 * 1000; // 2 hours
+
+// --- Process & Signal Cleanup Registry ---
+
+const activeChildProcesses = new Set();
+const cleanupCallbacks = new Set();
+let signalHandlersRegistered = false;
+let isShuttingDown = false;
+
+function runAllCleanupsSync() {
+  for (const child of activeChildProcesses) {
+    try {
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    } catch (e) { }
+  }
+  activeChildProcesses.clear();
+
+  for (const cb of cleanupCallbacks) {
+    try {
+      cb();
+    } catch (e) { }
+  }
+}
+
+function registerCleanupHook(cb) {
+  if (typeof cb === 'function') {
+    cleanupCallbacks.add(cb);
+  }
+  if (!signalHandlersRegistered) {
+    signalHandlersRegistered = true;
+    const onSignal = (signal) => {
+      if (isShuttingDown) return;
+      isShuttingDown = true;
+      console.warn(`\n收到 ${signal} 信号，正在清理子进程与临时资源...`);
+      runAllCleanupsSync();
+      process.exit(130);
+    };
+    process.on('SIGINT', () => onSignal('SIGINT'));
+    process.on('SIGTERM', () => onSignal('SIGTERM'));
+    process.on('exit', () => runAllCleanupsSync());
+  }
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+function createProcessLock(lockFilePath, staleMs = DEFAULT_LOCK_STALE_MS) {
+  let acquired = false;
+
+  const release = () => {
+    if (!acquired) return;
+    acquired = false;
+    try {
+      if (fs.existsSync(lockFilePath)) {
+        fs.unlinkSync(lockFilePath);
+      }
+    } catch (e) { }
+  };
+
+  const acquire = () => {
+    try {
+      fs.mkdirSync(path.dirname(lockFilePath), { recursive: true });
+      if (fs.existsSync(lockFilePath)) {
+        const raw = fs.readFileSync(lockFilePath, 'utf8').trim();
+        const [pidStr, tsStr] = raw.split(':');
+        const pid = parseInt(pidStr, 10);
+        const ts = parseInt(tsStr, 10) || 0;
+        const isFresh = (Date.now() - ts) < staleMs;
+        if (pid && isFresh && isProcessAlive(pid)) {
+          console.warn(`检测到已有实例正在运行 (PID: ${pid})，为避免青龙任务重叠冲突，本次退出。`);
+          return false;
+        }
+        console.log(`清理过期锁文件 (PID: ${pid || '未知'})...`);
+      }
+      fs.writeFileSync(lockFilePath, `${process.pid}:${Date.now()}`);
+      acquired = true;
+      registerCleanupHook(release);
+      return true;
+    } catch (err) {
+      console.warn(`警告: 无法创建锁文件 (${formatError(err)})，继续执行。`);
+      return true;
+    }
+  };
+
+  return { acquire, release };
+}
+
+// --- General helpers ---
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function formatError(err) {
+  if (!err) return '未知错误';
+  if (err.message) return err.message;
+  if (Array.isArray(err.errors) && err.errors.length > 0) {
+    return err.errors.map((e) => e.message || e.code || String(e)).join('; ');
+  }
+  return err.code || String(err);
+}
+
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return min > 0 ? `${min}分${sec}秒` : `${sec}秒`;
+}
+
+function toBool(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  const s = String(val).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  return undefined;
+}
+
+function maskSensitiveUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return rawUrl;
+  try {
+    const u = new URL(rawUrl);
+    if (u.username && u.username.length > 8) {
+      u.username = `${u.username.slice(0, 4)}****${u.username.slice(-4)}`;
+    }
+    if (u.password) u.password = '****';
+    const sensitiveKeys = ['token', 'key', 'secret', 'password', 'pwd', 'auth', 'apikey', 'api_key'];
+    for (const k of Array.from(u.searchParams.keys())) {
+      if (sensitiveKeys.some((sk) => k.toLowerCase().includes(sk))) {
+        u.searchParams.set(k, '***');
+      }
+    }
+    return u.toString();
+  } catch (e) {
+    return rawUrl.replace(/([?&](?:token|key|secret|password|auth)=)[^&\s]+/gi, '$1***');
+  }
+}
+
+function maskBarkPush(rawBark) {
+  if (!rawBark || typeof rawBark !== 'string') return '';
+  const trimmed = rawBark.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const segments = u.pathname.split('/').filter(Boolean);
+      if (segments.length > 0) {
+        const last = segments[segments.length - 1];
+        segments[segments.length - 1] = last.length > 8
+          ? `${last.slice(0, 4)}****${last.slice(-4)}`
+          : '****';
+        u.pathname = `/${segments.join('/')}`;
+      }
+      return u.toString();
+    } catch (e) {
+      return '****';
+    }
+  }
+  return trimmed.length > 8 ? `${trimmed.slice(0, 4)}****${trimmed.slice(-4)}` : '****';
+}
+
+function normalizeProxyPrefix(proxy) {
+  if (!proxy || typeof proxy !== 'string') return '';
+  const trimmed = proxy.trim();
+  if (!trimmed) return '';
+  return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+function applyGithubProxy(url, githubProxy) {
+  const prefix = normalizeProxyPrefix(githubProxy);
+  if (!prefix || !url) return url;
+  if (url.startsWith(prefix)) return url;
+  if (/^https?:\/\/(github\.com|raw\.githubusercontent\.com|gist\.githubusercontent\.com)\//i.test(url)) {
+    return `${prefix}${url}`;
+  }
+  return url;
+}
+
+function execFilePromise(cmd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, options, (error, stdout, stderr) => {
+      if (error) reject(new Error(stderr ? `${error.message}: ${stderr.trim()}` : error.message));
+      else resolve(stdout);
+    });
+  });
+}
+
+// --- Directory & config loading ---
 
 function resolveDataDir() {
   const envDir = process.env.LOCAL_DATA_DIR;
@@ -16,6 +217,21 @@ function resolveDataDir() {
     : path.join(PROJECT_ROOT, 'data');
   try { fs.mkdirSync(resolved, { recursive: true }); } catch (e) { }
   return resolved;
+}
+
+function parseValueStrippingQuotesAndComment(rawVal) {
+  const val = String(rawVal ?? '').trim();
+  if (!val) return '';
+  if (val.startsWith('"')) {
+    const endQuote = val.indexOf('"', 1);
+    return endQuote !== -1 ? val.slice(1, endQuote) : val.slice(1);
+  }
+  if (val.startsWith("'")) {
+    const endQuote = val.indexOf("'", 1);
+    return endQuote !== -1 ? val.slice(1, endQuote) : val.slice(1);
+  }
+  const commentIdx = val.search(/\s+#/);
+  return commentIdx !== -1 ? val.slice(0, commentIdx).trim() : val;
 }
 
 function loadEnvFromConfigTxtIfNeeded(filePath) {
@@ -29,39 +245,34 @@ function loadEnvFromConfigTxtIfNeeded(filePath) {
     const idx = trimmed.indexOf('=');
     if (idx <= 0) continue;
     const key = trimmed.slice(0, idx).trim();
-    let value = trimmed.slice(idx + 1).trim();
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    const value = parseValueStrippingQuotesAndComment(trimmed.slice(idx + 1));
+    if (process.env[key] === undefined || process.env[key] === '') {
+      process.env[key] = value;
     }
-    if (!process.env[key]) process.env[key] = value;
   }
 }
 
 function parseConfigShToEnv(data) {
-  const lines = data.split('\n');
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('export ')) continue;
+  const parsed = {};
+  const lines = String(data || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || !trimmed.startsWith('export ')) continue;
+    const match = trimmed.match(/^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (!match) continue;
 
-    let m = trimmed.match(/^export\s+(\w+)="([^"]*)"$/);
-    if (m) {
-      if (!process.env[m[1]]) process.env[m[1]] = m[2];
-      continue;
-    }
+    const key = match[1];
+    const value = parseValueStrippingQuotesAndComment(match[2]);
+    parsed[key] = value;
+    parsed[key.toLowerCase()] = value;
 
-    m = trimmed.match(/^export\s+(\w+)='([^']*)'$/);
-    if (m) {
-      if (!process.env[m[1]]) process.env[m[1]] = m[2];
-      continue;
-    }
-
-    m = trimmed.match(/^export\s+(\w+)=(.+)$/);
-    if (m) {
-      const key = m[1];
-      const raw = (m[2] || '').trim();
-      if (!process.env[key]) process.env[key] = raw;
+    // 仅在环境变量未设置时注入，不覆盖青龙「环境变量」页更高优先级配置
+    if (process.env[key] === undefined || process.env[key] === '') {
+      process.env[key] = value;
     }
   }
+  return parsed;
 }
 
 function loadEnvFromQingLongConfigIfNeeded() {
@@ -80,27 +291,41 @@ function loadEnvFromQingLongConfigIfNeeded() {
           for (const [k, v] of Object.entries(json)) {
             if (v === undefined || v === null) continue;
             const str = String(v);
-            if (!process.env[k]) process.env[k] = str;
+            if (process.env[k] === undefined || process.env[k] === '') {
+              process.env[k] = str;
+            }
           }
         }
       } else {
         parseConfigShToEnv(raw);
       }
       console.log(`已加载青龙配置文件: ${fp}`);
-      return;
+      return fp;
     } catch (e) {
       console.warn(`无法加载青龙配置 ${fp}: ${e.message}`);
     }
   }
+  return null;
 }
 
 // --- File system helpers ---
 
 function findBinaryRecursive(dir, targetNames) {
-  const files = fs.readdirSync(dir);
+  let files;
+  try {
+    files = fs.readdirSync(dir);
+  } catch (e) {
+    return null;
+  }
   for (const file of files) {
+    if (file === '.git' || file === 'node_modules') continue;
     const fullPath = path.join(dir, file);
-    const stat = fs.statSync(fullPath);
+    let stat;
+    try {
+      stat = fs.statSync(fullPath);
+    } catch (e) {
+      continue;
+    }
     if (stat.isDirectory()) {
       const found = findBinaryRecursive(fullPath, targetNames);
       if (found) return found;
@@ -124,34 +349,337 @@ function findFileUpwards(filename, startDir) {
   return null;
 }
 
-// --- Notification ---
+function resolveLocalFilePath(rawPath, baseDir = PROJECT_ROOT) {
+  if (!rawPath) return null;
+  const cleaned = rawPath.startsWith('file://') ? rawPath.slice('file://'.length) : rawPath;
+  const candidates = [
+    cleaned,
+    path.resolve(baseDir, cleaned),
+    path.resolve(PROJECT_ROOT, cleaned),
+    path.resolve(process.cwd(), cleaned),
+    path.resolve('/ql', cleaned),
+    path.resolve('/ql/data', cleaned),
+    path.resolve('/ql/data/scripts', cleaned)
+  ];
 
-async function sendNotification(title, content) {
-  console.log(`\n准备发送通知 [${title}]...`);
-  try {
-    const sendNotifyPath = findFileUpwards('sendNotify.js');
-    if (sendNotifyPath) {
-      const notify = require(sendNotifyPath);
-      if (notify && typeof notify.sendNotify === 'function') {
-        await notify.sendNotify(title, content);
-        console.log('Node.js sendNotify.js 方式通知发送完毕。');
+  const strippedData = cleaned.replace(/^\.?\/?data\//, '');
+  if (strippedData !== cleaned) {
+    candidates.push(path.resolve('/ql/data', strippedData));
+  }
+
+  const seen = new Set();
+  for (const p of candidates) {
+    const normalized = path.normalize(p);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    try {
+      if (fs.existsSync(normalized) && fs.statSync(normalized).isFile()) {
+        return normalized;
+      }
+    } catch (e) { }
+  }
+  return null;
+}
+
+// --- Robust HTTP GET (timeout + redirects + User-Agent + retries) ---
+
+function httpGetTextOnce(url, options = {}, redirectCount = 0) {
+  const timeoutMs = options.timeoutMs || 15000;
+  const userAgent = options.userAgent || process.env.USER_AGENT || DEFAULT_USER_AGENT;
+
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch (e) {
+      return reject(new Error(`无效 URL: ${url}`));
+    }
+
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = client.get(
+      parsed,
+      {
+        timeout: timeoutMs,
+        headers: {
+          'User-Agent': userAgent,
+          Accept: '*/*',
+          ...(options.headers || {}),
+        },
+      },
+      (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          if (redirectCount >= MAX_REDIRECTS) {
+            return done(new Error(`重定向次数超过上限 (${MAX_REDIRECTS})`));
+          }
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          clearTimeout(hardTimer);
+          settled = true;
+          return httpGetTextOnce(nextUrl, options, redirectCount + 1).then(resolve, reject);
+        }
+
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          res.resume();
+          return done(new Error(`HTTP 状态码 ${res.statusCode}`));
+        }
+
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => done(null, Buffer.concat(chunks).toString('utf8')));
+        res.on('error', (err) => done(new Error(`响应读取错误: ${formatError(err)}`)));
+      },
+    );
+
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(new Error(`请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs + 1000);
+
+    req.on('timeout', () => {
+      req.destroy();
+      done(new Error(`连接超时 (${timeoutMs}ms)`));
+    });
+
+    req.on('error', (err) => done(new Error(`网络错误: ${formatError(err)}`)));
+  });
+}
+
+async function httpGetText(url, options = {}) {
+  const maxAttempts = Math.max(1, options.retries || 1);
+  const retryDelayMs = options.retryDelayMs ?? 2000;
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await httpGetTextOnce(url, options, 0);
+    } catch (err) {
+      lastError = err;
+      if (attempt < maxAttempts) {
+        if (typeof options.onRetry === 'function') {
+          options.onRetry(attempt, maxAttempts, err);
+        }
+        await sleep(retryDelayMs);
       }
     }
+  }
+  throw lastError;
+}
+
+// --- Unified Notification (BESTIP_BARK_PUSH + QingLong sendNotify.js + BARK_PUSH fallback + notify.py) ---
+
+function normalizeBarkEndpoint(rawBark) {
+  if (!rawBark || typeof rawBark !== 'string') return null;
+  let trimmed = rawBark.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed)) {
+    trimmed = `https://api.day.app/${trimmed}`;
+  }
+  try {
+    new URL(trimmed);
+    return trimmed;
   } catch (e) {
-    console.warn(`通知模块调用失败: ${e.message}`);
+    return null;
   }
 }
 
-// --- CIDR expansion ---
+function postJsonOnce(urlStr, payload, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const bodyBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const req = client.request(
+      {
+        hostname: parsed.hostname,
+        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
+        path: parsed.pathname + parsed.search,
+        method: 'POST',
+        timeout: timeoutMs,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Length': bodyBuf.length,
+          'User-Agent': process.env.USER_AGENT || DEFAULT_USER_AGENT,
+        },
+      },
+      (res) => {
+        let responseBody = '';
+        res.on('data', (chunk) => { responseBody += chunk; });
+        res.on('end', () => done(null, { statusCode: res.statusCode, body: responseBody }));
+        res.on('error', (err) => done(err));
+      },
+    );
+
+    const hardTimer = setTimeout(() => {
+      req.destroy();
+      done(new Error(`请求超时 (${timeoutMs}ms)`));
+    }, timeoutMs + 1000);
+
+    req.on('timeout', () => {
+      req.destroy();
+      done(new Error(`连接超时 (${timeoutMs}ms)`));
+    });
+    req.on('error', (err) => done(err));
+
+    req.write(bodyBuf);
+    req.end();
+  });
+}
+
+async function sendBarkNotification(title, content, extraParams = {}, explicitTarget = null) {
+  const rawTarget = explicitTarget || process.env.BESTIP_BARK_PUSH || process.env.BARK_PUSH || '';
+  const endpoint = normalizeBarkEndpoint(rawTarget);
+  if (!endpoint) return false;
+
+  const group = process.env.BESTIP_BARK_GROUP || process.env.BARK_GROUP || 'CF优选';
+  const sound = process.env.BESTIP_BARK_SOUND || process.env.BARK_SOUND || '';
+  const icon = process.env.BESTIP_BARK_ICON || process.env.BARK_ICON || '';
+  const level = process.env.BESTIP_BARK_LEVEL || process.env.BARK_LEVEL || 'active';
+  const archive = process.env.BESTIP_BARK_ARCHIVE || process.env.BARK_ARCHIVE || '';
+  const jumpUrl = extraParams.url || process.env.BESTIP_BARK_URL || process.env.BARK_URL || '';
+
+  const payload = { title, body: content };
+  if (group) payload.group = group;
+  if (sound) payload.sound = sound;
+  if (icon) payload.icon = icon;
+  if (level) payload.level = level;
+  if (archive !== '') payload.isArchive = archive;
+  if (jumpUrl) payload.url = jumpUrl;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const { statusCode, body } = await postJsonOnce(endpoint, payload, 15000);
+      let parsed = null;
+      try { parsed = JSON.parse(body); } catch (e) { }
+
+      if (statusCode >= 200 && statusCode < 300 && (!parsed || parsed.code === 200)) {
+        console.log(`✓ Bark 推送成功 (${maskBarkPush(endpoint)})`);
+        return true;
+      }
+      const errDetail = parsed && parsed.message ? parsed.message : body.slice(0, 200);
+      throw new Error(`HTTP ${statusCode}: ${errDetail}`);
+    } catch (err) {
+      console.warn(`Bark 第 ${attempt} 次推送失败 (${formatError(err)})`);
+      if (attempt < 3) await sleep(2000);
+    }
+  }
+  return false;
+}
+
+async function sendNotification(title, content, extraParams = {}) {
+  console.log(`\n准备发送通知 [${title}]...`);
+  let sentAny = false;
+  let barkSentDirectly = false;
+
+  const dedicatedBark = (process.env.BESTIP_BARK_PUSH || '').trim();
+  const generalBark = (process.env.BARK_PUSH || '').trim();
+  const skipQlNotify = toBool(process.env.SKIP_QL_NOTIFY) || false;
+
+  // 渠道 1: 若配置了专用 BESTIP_BARK_PUSH，直接推送（不与青龙 sendNotify 重复）
+  if (dedicatedBark) {
+    barkSentDirectly = await sendBarkNotification(title, content, extraParams, dedicatedBark);
+    if (barkSentDirectly) sentAny = true;
+  }
+
+  // 渠道 2: 青龙 sendNotify.js（传入 extraParams 支持 Bark 点击跳转）
+  let qlNotifySent = false;
+  if (!skipQlNotify) {
+    try {
+      const sendNotifyPath = findFileUpwards('sendNotify.js', PROJECT_ROOT);
+      if (sendNotifyPath) {
+        const notify = require(sendNotifyPath);
+        if (notify && typeof notify.sendNotify === 'function') {
+          for (let attempt = 1; attempt <= 3; attempt++) {
+            try {
+              await notify.sendNotify(title, content, extraParams);
+              console.log('✓ 通知发送成功 (sendNotify.js)');
+              qlNotifySent = true;
+              sentAny = true;
+              break;
+            } catch (sendErr) {
+              console.warn(`sendNotify.js 第 ${attempt} 次发送失败: ${formatError(sendErr)}`);
+              if (attempt < 3) await sleep(2000);
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn(`sendNotify.js 加载失败: ${formatError(e)}`);
+    }
+  }
+
+  // 渠道 3: 内置 Bark 兜底（当设置了 SKIP_QL_NOTIFY=true 或未找到/失败 sendNotify.js，且配置了通用 BARK_PUSH 时）
+  if (!barkSentDirectly && !qlNotifySent && generalBark) {
+    const ok = await sendBarkNotification(title, content, extraParams, generalBark);
+    if (ok) sentAny = true;
+  }
+
+  // 渠道 4: 备用 notify.py（execFile 安全传参）
+  if (!sentAny && !skipQlNotify) {
+    const notifyScript = '/ql/scripts/notify.py';
+    if (fs.existsSync(notifyScript)) {
+      try {
+        const stdout = await execFilePromise('python3', [notifyScript, title, content]);
+        if (stdout && stdout.trim()) console.log(`notify.py 输出: ${stdout.trim()}`);
+        console.log('✓ 通知发送成功 (notify.py)');
+        sentAny = true;
+      } catch (e) {
+        console.warn(`notify.py 发送失败: ${formatError(e)}`);
+      }
+    }
+  }
+
+  if (!sentAny) {
+    console.log('未找到可用通知渠道，跳过通知。');
+  }
+}
+
+// --- CIDR expansion & IPv4 validation ---
+
+function isValidIpv4(ip) {
+  const parts = String(ip).split('.');
+  return (
+    parts.length === 4 &&
+    parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
+  );
+}
+
+function isPublicIpv4(ip) {
+  if (!isValidIpv4(ip)) return false;
+  const [a, b] = String(ip).split('.').map(Number);
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  return true;
+}
 
 function cidrToIps(cidr) {
-  const m = cidr.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  const m = String(cidr).match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
   if (!m) return [cidr];
-  const parts = [parseInt(m[1]), parseInt(m[2]), parseInt(m[3]), parseInt(m[4])];
-  const mask = parseInt(m[5]);
-  if (parts.some(p => p > 255) || mask < 0 || mask > 32) return [cidr];
+  const parts = [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10)];
+  const mask = parseInt(m[5], 10);
+  if (parts.some((p) => p > 255) || mask < 0 || mask > 32) return [];
   const hostBits = 32 - mask;
-  const count = 1 << hostBits;
+  // 使用 Math.pow 避免 JS 32 位位运算在 hostBits >= 31 时溢出为负数或 1
+  const count = Math.pow(2, hostBits);
   if (count > 2000000) {
     console.warn(`CIDR ${cidr} 包含 ${count} 个 IP (>200万)，已跳过`);
     return [];
@@ -160,70 +688,66 @@ function cidrToIps(cidr) {
     console.warn(`CIDR ${cidr} 包含 ${count} 个 IP，展开可能消耗较多内存`);
   }
   const ipInt = ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
-  const base = ((ipInt >>> hostBits) << hostBits) >>> 0;
+  const maskBits = hostBits === 32 ? 0 : (~((1 << hostBits) - 1)) >>> 0;
+  const base = (ipInt & maskBits) >>> 0;
   const ips = [];
   for (let i = 0; i < count; i++) {
-    const a = base + i;
-    ips.push(`${(a >>> 24) & 0xFF}.${(a >>> 16) & 0xFF}.${(a >>> 8) & 0xFF}.${a & 0xFF}`);
+    const a = (base + i) >>> 0;
+    ips.push(`${(a >>> 24) & 0xff}.${(a >>> 16) & 0xff}.${(a >>> 8) & 0xff}.${a & 0xff}`);
   }
   return ips;
 }
 
 function expandCidrs(ipList) {
-  return ipList.flatMap(ip => cidrToIps(ip));
+  return ipList.flatMap((ip) => cidrToIps(ip));
 }
 
-function isValidIpv4(ip) {
-  const parts = String(ip).split('.');
-  return parts.length === 4 && parts.every(part => /^\d+$/.test(part) && Number(part) >= 0 && Number(part) <= 255);
-}
-
-function normalizeIpv4Candidate(raw) {
+function normalizeIpv4Candidate(raw, options = {}) {
+  const publicOnly = options.publicOnly !== false;
+  const checkIp = publicOnly ? isPublicIpv4 : isValidIpv4;
   const value = String(raw || '').trim();
   if (!value) return '';
 
   if (/^\d{1,3}(?:\.\d{1,3}){3}\/\d{1,2}$/.test(value)) {
     const [ip, mask] = value.split('/');
-    return isValidIpv4(ip) && Number(mask) >= 0 && Number(mask) <= 32 ? value : '';
+    const maskNum = Number(mask);
+    return checkIp(ip) && maskNum >= 0 && maskNum <= 32 ? value : '';
   }
 
-  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d+$/.test(value)) {
-    const [ip] = value.split(':');
-    return isValidIpv4(ip) ? value : '';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(value)) {
+    const [ip, portStr] = value.split(':');
+    const port = Number(portStr);
+    return checkIp(ip) && port >= 1 && port <= 65535 ? value : '';
   }
 
-  return isValidIpv4(value) ? value : '';
+  return checkIp(value) ? value : '';
 }
 
-function extractValidIpv4Candidates(text) {
-  const matches = String(text || '').match(/\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?(?::\d+)?\b/g) || [];
-  return matches.map(candidate => normalizeIpv4Candidate(candidate)).filter(Boolean);
+function extractValidIpv4Candidates(text, options = {}) {
+  const matches = String(text || '').match(/\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?(?::\d{1,5})?\b/g) || [];
+  return matches.map((candidate) => normalizeIpv4Candidate(candidate, options)).filter(Boolean);
 }
 
-// --- cfst output cleaning (QingLong compatibility) ---
+// --- cfst output cleaning (QingLong compatibility + signal cleanup + timeout) ---
 
-/**
- * Spawn a process whose stdout uses \r for in-place progress bars
- * (like CloudflareST). Filters out progress bar frames and only
- * emits clean, readable lines suitable for QingLong or other
- * non-TTY log viewers.
- */
 function spawnWithCleanOutput(command, args, options = {}) {
-  const { spawn: spawnImpl } = require('child_process');
-  const child = spawnImpl(command, args, {
-    ...options,
+  const { timeoutMs, ...spawnOpts } = options;
+  registerCleanupHook(null);
+
+  const child = spawn(command, args, {
+    ...spawnOpts,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
+  activeChildProcesses.add(child);
 
   let lineBuffer = '';
   let lastEmitted = '';
+  let timedOut = false;
 
   const emit = (raw) => {
     const trimmed = raw.trim();
     if (!trimmed) return;
-    // Skip progress bar lines (brackets with progress indicators)
     if (/\[[↗↘↙↖↕↔_\-= ]+\]/.test(trimmed)) return;
-    // Skip standalone fraction lines like "0 / 5000"
     if (/^\d+\s*\/\s*\d+\s*$/.test(trimmed)) return;
     if (trimmed === lastEmitted) return;
     lastEmitted = trimmed;
@@ -233,36 +757,87 @@ function spawnWithCleanOutput(command, args, options = {}) {
   const onData = (data) => {
     const text = data.toString();
     for (const ch of text) {
-      if (ch === '\n') { emit(lineBuffer); lineBuffer = ''; }
-      else if (ch === '\r') { lineBuffer = ''; }
-      else { lineBuffer += ch; }
+      if (ch === '\n') {
+        emit(lineBuffer);
+        lineBuffer = '';
+      } else if (ch === '\r') {
+        lineBuffer = '';
+      } else {
+        lineBuffer += ch;
+      }
     }
   };
 
   child.stdout.on('data', onData);
   child.stderr.on('data', onData);
 
+  let timer = null;
+  if (timeoutMs && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill('SIGTERM');
+        }
+      } catch (e) { }
+      setTimeout(() => {
+        try {
+          if (child.exitCode === null && child.signalCode === null) {
+            child.kill('SIGKILL');
+          }
+        } catch (e) { }
+      }, 1500);
+    }, timeoutMs);
+  }
+
   return new Promise((resolve, reject) => {
     child.on('close', (code) => {
+      if (timer) clearTimeout(timer);
+      activeChildProcesses.delete(child);
       if (lineBuffer.trim()) emit(lineBuffer);
+      if (timedOut) {
+        reject(new Error(`子进程执行超时 (${Math.round(timeoutMs / 1000)}s)`));
+        return;
+      }
       resolve(code);
     });
-    child.on('error', reject);
+    child.on('error', (err) => {
+      if (timer) clearTimeout(timer);
+      activeChildProcesses.delete(child);
+      reject(err);
+    });
   });
 }
 
 module.exports = {
+  PROJECT_ROOT,
+  DEFAULT_USER_AGENT,
   resolveDataDir,
   loadEnvFromConfigTxtIfNeeded,
   parseConfigShToEnv,
   loadEnvFromQingLongConfigIfNeeded,
   findBinaryRecursive,
   findFileUpwards,
+  resolveLocalFilePath,
+  httpGetText,
+  sendBarkNotification,
+  normalizeBarkEndpoint,
   sendNotification,
   cidrToIps,
   expandCidrs,
   extractValidIpv4Candidates,
   isValidIpv4,
+  isPublicIpv4,
   normalizeIpv4Candidate,
   spawnWithCleanOutput,
+  createProcessLock,
+  registerCleanupHook,
+  execFilePromise,
+  formatError,
+  formatDuration,
+  maskSensitiveUrl,
+  maskBarkPush,
+  applyGithubProxy,
+  sleep,
+  toBool,
 };

@@ -4,22 +4,25 @@ const $ = new Env('CFST优选测速');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { spawn, exec } = require('child_process');
-const https = require('https');
-const http = require('http');
 
 const {
   resolveDataDir,
   loadEnvFromConfigTxtIfNeeded,
-  parseConfigShToEnv,
   loadEnvFromQingLongConfigIfNeeded,
   findBinaryRecursive,
-  findFileUpwards,
+  resolveLocalFilePath,
+  httpGetText,
   sendNotification,
-  cidrToIps,
   expandCidrs,
   extractValidIpv4Candidates,
   spawnWithCleanOutput,
+  createProcessLock,
+  execFilePromise,
+  formatError,
+  formatDuration,
+  maskSensitiveUrl,
+  maskBarkPush,
+  applyGithubProxy,
 } = require('./utils/shared');
 
 function getSelectDataPaths(dataRootDir = resolveDataDir()) {
@@ -32,14 +35,19 @@ function getSelectDataPaths(dataRootDir = resolveDataDir()) {
     outputPreferredIpFile: path.join(dataDir, 'preferred_ips.txt'),
     tempIpFile: path.join(dataDir, 'ips.txt'),
     resultCsvFile: path.join(dataDir, 'result.csv'),
+    lockFile: path.join(dataDir, 'cfst_select.lock'),
   };
 }
 
 // ================================
-// 本地目录约定
+// 先加载配置，再解析数据目录（修复 LOCAL_DATA_DIR 时序问题）
 // ================================
 
 const CONFIG_TXT_PATH = path.join(__dirname, 'config.txt');
+// 优先级：青龙面板环境变量 > 青龙 config.json/config.sh > 本地 config.txt
+loadEnvFromQingLongConfigIfNeeded();
+loadEnvFromConfigTxtIfNeeded(CONFIG_TXT_PATH);
+
 const SELECT_DATA_PATHS = getSelectDataPaths();
 const DATA_DIR = SELECT_DATA_PATHS.dataDir;
 try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { }
@@ -49,10 +57,7 @@ const OUTPUT_IP_FILE = SELECT_DATA_PATHS.outputIpFile;
 const OUTPUT_PREFERRED_IP_FILE = SELECT_DATA_PATHS.outputPreferredIpFile;
 const TEMP_IP_FILE = SELECT_DATA_PATHS.tempIpFile;
 const RESULT_CSV_FILE = SELECT_DATA_PATHS.resultCsvFile;
-
-// 优先：青龙环境变量(天然优先) > 青龙 config -> 再用本目录 config.txt 补齐默认值
-loadEnvFromQingLongConfigIfNeeded();
-loadEnvFromConfigTxtIfNeeded(CONFIG_TXT_PATH);
+const LOCK_FILE = SELECT_DATA_PATHS.lockFile;
 
 // ================================
 // CloudflareST 自动下载与执行
@@ -87,42 +92,54 @@ function normalizeLatencyTestConcurrency(rawValue) {
   return parsed > 0 ? parsed : 200;
 }
 
-async function downloadCFST() {
+function toInt(val, defaultValue) {
+  if (val === undefined || val === null || val === '') return defaultValue;
+  const n = Number.parseInt(String(val).trim(), 10);
+  return Number.isFinite(n) ? n : defaultValue;
+}
+
+function toFloat(val, defaultValue) {
+  if (val === undefined || val === null || val === '') return defaultValue;
+  const n = Number.parseFloat(String(val).trim());
+  return Number.isFinite(n) ? n : defaultValue;
+}
+
+async function downloadCFST(config = {}) {
   const platform = os.platform();
   const arch = os.arch();
-  let fileName = '';
-  let isZip = false;
+  const githubProxy = (config.github_proxy || process.env.GITHUB_PROXY || process.env.github_proxy || '').trim();
+  const assetPrefix = getReleaseAssetPrefix(platform, arch);
 
-  const rawProxy = (process.env.github_proxy || '').trim();
-  const normalizedProxy = rawProxy ? (rawProxy.endsWith('/') ? rawProxy : `${rawProxy}/`) : '';
-
-  async function fetchLatestReleaseAssetUrl(assetNamePrefix) {
+  async function fetchLatestReleaseAssetUrl(prefix) {
     const apiUrl = 'https://api.github.com/repos/XIU2/CloudflareSpeedTest/releases/latest';
-    const jsonText = await new Promise((resolve, reject) => {
-      https.get(apiUrl, { headers: { 'User-Agent': 'cfst-local-script' } }, (res) => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          reject(new Error(`GitHub API HTTP ${res.statusCode}`));
-          return;
-        }
-        let data = '';
-        res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve(data));
-      }).on('error', reject);
-    });
-
-    const release = JSON.parse(jsonText);
-    const assets = Array.isArray(release.assets) ? release.assets : [];
-    const matched = assets.find(a => a && typeof a.name === 'string' && a.name.startsWith(assetNamePrefix));
-    if (!matched || !matched.browser_download_url) {
-      throw new Error(`未在 latest release 资产中找到 ${assetNamePrefix}*，请检查平台/架构或上游改名。`);
+    try {
+      const jsonText = await httpGetText(apiUrl, {
+        timeoutMs: 15000,
+        retries: 2,
+        headers: { 'User-Agent': 'cfst-local-script', Accept: 'application/vnd.github+json' },
+      });
+      const release = JSON.parse(jsonText);
+      const assets = Array.isArray(release.assets) ? release.assets : [];
+      const matched = assets.find((a) => a && typeof a.name === 'string' && a.name.startsWith(prefix));
+      if (matched && matched.browser_download_url) {
+        return { name: matched.name, url: matched.browser_download_url };
+      }
+    } catch (apiErr) {
+      console.warn(`查询 GitHub Release API 失败 (${formatError(apiErr)})，尝试使用默认最新下载链接...`);
     }
-    return { name: matched.name, url: matched.browser_download_url };
+
+    // 兜底：直接拼 latest/download URL（配合 github_proxy 可绕过 api.github.com 限流）
+    const ext = platform === 'win32' ? '.zip' : '.tar.gz';
+    const fallbackName = `${prefix}${ext}`;
+    return {
+      name: fallbackName,
+      url: `https://github.com/XIU2/CloudflareSpeedTest/releases/latest/download/${fallbackName}`,
+    };
   }
 
-  const assetPrefix = getReleaseAssetPrefix(platform, arch);
   const latest = await fetchLatestReleaseAssetUrl(assetPrefix);
-  fileName = latest.name;
-  isZip = fileName.endsWith('.zip');
+  const fileName = latest.name;
+  const isZip = fileName.endsWith('.zip');
   const destPath = path.join(__dirname, fileName);
 
   function isGzipFile(fp) {
@@ -139,47 +156,47 @@ async function downloadCFST() {
 
   async function curlDownload(url) {
     console.log(`正在下载 CloudflareSpeedTest... (URL: ${url})`);
-    await new Promise((resolve, reject) => {
-      exec(
-        `curl -L --fail --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 180 -o "${destPath}" "${url}"`,
-        (error) => {
-        if (error) return reject(new Error(`下载失败: ${error.message}`));
-        resolve();
-      });
-    });
-  }
-
-  function execWithTimeout(cmd, timeoutMs, errPrefix) {
-    return new Promise((resolve, reject) => {
-      exec(cmd, { timeout: timeoutMs }, (error) => {
-        if (error) return reject(new Error(`${errPrefix}: ${error.message}`));
-        resolve();
-      });
-    });
+    await execFilePromise(
+      'curl',
+      ['-L', '--fail', '--retry', '2', '--retry-delay', '1', '--connect-timeout', '15', '--max-time', '180', '-o', destPath, url],
+      { timeout: 190000 },
+    );
   }
 
   const directUrl = latest.url;
-  const primaryUrl = normalizedProxy ? `${normalizedProxy}${directUrl}` : directUrl;
-  const fallbackUrl = directUrl;
+  const primaryUrl = applyGithubProxy(directUrl, githubProxy);
 
-  // 先按当前 baseUrl 下载，若文件类型不符合预期则自动回退到直连 GitHub 再试一次
-  await curlDownload(primaryUrl);
+  try {
+    await curlDownload(primaryUrl);
+  } catch (err) {
+    if (primaryUrl !== directUrl) {
+      console.warn(`通过加速代理下载失败 (${formatError(err)})，切换直连 GitHub 重试...`);
+      try { fs.unlinkSync(destPath); } catch (e) { }
+      await curlDownload(directUrl);
+    } else {
+      throw err;
+    }
+  }
+
   if (!isZip && !isGzipFile(destPath)) {
     console.warn('下载到的 tar.gz 文件格式异常，自动切换直连 GitHub 重试一次...');
     try { fs.unlinkSync(destPath); } catch (e) { }
-    await curlDownload(fallbackUrl);
+    await curlDownload(directUrl);
   }
 
   console.log('正在解压...');
   try {
     if (isZip) {
-      // zip 优先用 unzip（macOS 上 tar -xf zip 可能会卡住）
-      await execWithTimeout(`unzip -o "${destPath}" -d "${__dirname}"`, 120000, '解压 zip 失败');
+      try {
+        await execFilePromise('unzip', ['-o', destPath, '-d', __dirname], { timeout: 120000 });
+      } catch (unzipErr) {
+        await execFilePromise('tar', ['-xf', destPath, '-C', __dirname], { timeout: 120000 });
+      }
     } else {
       if (!isGzipFile(destPath)) {
-        throw new Error('tar.gz 文件格式异常（不是 gzip 压缩包），请检查 github_proxy 或网络劫持/重定向。');
+        throw new Error('tar.gz 文件格式异常（不是 gzip 压缩包），请检查 github_proxy 或网络重定向。');
       }
-      await execWithTimeout(`tar -xzf "${destPath}" -C "${__dirname}"`, 120000, '解压 tar.gz 失败');
+      await execFilePromise('tar', ['-xzf', destPath, '-C', __dirname], { timeout: 120000 });
     }
   } finally {
     try { fs.unlinkSync(destPath); } catch (e) { }
@@ -199,85 +216,26 @@ async function downloadCFST() {
 // 配置与辅助逻辑
 // ================================
 
-function parseConfigSh(data) {
-  const config = {};
-  const lines = data.split('\n');
-  for (const line of lines) {
-    if (line.trim().startsWith('export ')) {
-      const match = line.match(/export\s+(\w+)="([^"]+)"/);
-      if (match) {
-        const key = match[1];
-        const value = match[2];
-        if (!process.env[key]) process.env[key] = value;
-        config[key.toLowerCase()] = value;
-      } else {
-        const matchInt = line.match(/export\s+(\w+)=([0-9]+)/);
-        if (matchInt) {
-          if (!process.env[matchInt[1]]) process.env[matchInt[1]] = matchInt[2];
-          config[matchInt[1].toLowerCase()] = matchInt[2];
-        }
-      }
-    }
-  }
-  return config;
-}
-
 function loadConfig() {
-  const config = {};
-  const envConfig = {
-    ip_source_url: process.env.IP_SOURCE_URL,
-    cfst_select_latency_threshold: process.env.CFST_SELECT_LATENCY_THRESHOLD ? parseInt(process.env.CFST_SELECT_LATENCY_THRESHOLD) : undefined,
-    cfst_select_speed_test_duration_s: process.env.CFST_SELECT_SPEED_TEST_DURATION_S ? parseInt(process.env.CFST_SELECT_SPEED_TEST_DURATION_S) : undefined,
-    cfst_select_download_speed_threshold_mbps: process.env.CFST_SELECT_DOWNLOAD_SPEED_THRESHOLD_MBPS ? parseFloat(process.env.CFST_SELECT_DOWNLOAD_SPEED_THRESHOLD_MBPS) : undefined,
-    preferred_ip_count: process.env.PREFERRED_IP_COUNT ? parseInt(process.env.PREFERRED_IP_COUNT) : undefined,
-    cfst_select_test_count: process.env.CFST_SELECT_TEST_COUNT ? parseInt(process.env.CFST_SELECT_TEST_COUNT) : undefined,
-    cfst_select_latency_test_concurrency: process.env.CFST_SELECT_LATENCY_TEST_CONCURRENCY ? parseInt(process.env.CFST_SELECT_LATENCY_TEST_CONCURRENCY) : undefined,
-    ip_random_source_url: process.env.IP_RANDOM_SOURCE_URL,
-    ip_random_sample_count: process.env.IP_RANDOM_SAMPLE_COUNT ? parseInt(process.env.IP_RANDOM_SAMPLE_COUNT) : undefined,
-    cfst_select_speed_test_url: process.env.CFST_SELECT_SPEED_TEST_URL
+  const env = process.env;
+  const preferredIpCount = Math.max(1, toInt(env.PREFERRED_IP_COUNT, 10));
+  const config = {
+    ip_source_url: (env.IP_SOURCE_URL || '').trim() || null,
+    ip_random_source_url: (env.IP_RANDOM_SOURCE_URL || '').trim() || null,
+    ip_random_sample_count: Math.max(0, toInt(env.IP_RANDOM_SAMPLE_COUNT, 300)),
+    cfst_select_latency_threshold: Math.max(1, toInt(env.CFST_SELECT_LATENCY_THRESHOLD, 500)),
+    cfst_select_speed_test_duration_s: Math.max(1, toInt(env.CFST_SELECT_SPEED_TEST_DURATION_S, 10)),
+    cfst_select_download_speed_threshold_mbps: Math.max(0, toFloat(env.CFST_SELECT_DOWNLOAD_SPEED_THRESHOLD_MBPS, 10)),
+    cfst_select_test_count: Math.max(1, toInt(env.CFST_SELECT_TEST_COUNT, 30)),
+    preferred_ip_count: preferredIpCount,
+    cfst_select_latency_test_concurrency: normalizeLatencyTestConcurrency(env.CFST_SELECT_LATENCY_TEST_CONCURRENCY),
+    cfst_select_speed_test_url: (env.CFST_SELECT_SPEED_TEST_URL || '').trim() || null,
+    github_proxy: (env.GITHUB_PROXY || env.github_proxy || '').trim(),
+    ip_upload_api: (env.IP_UPLOAD_API || '').trim() || null,
+    ip_files_base_url: (env.IP_FILES_BASE_URL || '').trim() || null,
+    min_upload_ip_count: Math.max(1, toInt(env.MIN_UPLOAD_IP_COUNT, Math.min(3, preferredIpCount))),
+    cfst_max_run_s: Math.max(60, toInt(env.CFST_MAX_RUN_S, 1800)),
   };
-
-  // 兼容青龙 config.sh / config.json（保持原脚本能力）
-  const qinglongCandidates = [
-    '/ql/data/config/config.json',
-    '/ql/config/config.json',
-    '/ql/data/config/config.sh'
-  ];
-  let qlConfig = {};
-  for (const pathStr of qinglongCandidates) {
-    if (fs.existsSync(pathStr)) {
-      try {
-        const qlConfigData = fs.readFileSync(pathStr, 'utf8');
-        if (pathStr.endsWith('.json')) qlConfig = JSON.parse(qlConfigData);
-        else if (pathStr.endsWith('.sh')) qlConfig = parseConfigSh(qlConfigData);
-        console.log(`已加载配置文件: ${pathStr}`);
-        break;
-      } catch (e) {
-        console.warn(`无法加载配置 ${pathStr}: ${e.message}`);
-      }
-    }
-  }
-
-  const mergeConfig = (key, envValue, qlValue, defaultValue) => {
-    if (envValue !== undefined && envValue !== null && envValue !== '') {
-      config[key] = envValue;
-    } else if (qlValue !== undefined && qlValue !== null && qlValue !== '') {
-      config[key] = qlValue;
-    } else {
-      config[key] = defaultValue;
-    }
-  };
-
-  mergeConfig('ip_source_url', envConfig.ip_source_url, qlConfig.ip_source_url, null);
-  mergeConfig('cfst_select_latency_threshold', envConfig.cfst_select_latency_threshold, qlConfig.cfst_select_latency_threshold, 500);
-  mergeConfig('cfst_select_speed_test_duration_s', envConfig.cfst_select_speed_test_duration_s, qlConfig.cfst_select_speed_test_duration_s, 10);
-  mergeConfig('cfst_select_download_speed_threshold_mbps', envConfig.cfst_select_download_speed_threshold_mbps, qlConfig.cfst_select_download_speed_threshold_mbps, 10);
-  mergeConfig('cfst_select_test_count', envConfig.cfst_select_test_count, qlConfig.cfst_select_test_count, 30);
-  mergeConfig('preferred_ip_count', envConfig.preferred_ip_count, qlConfig.preferred_ip_count, 10);
-  mergeConfig('cfst_select_latency_test_concurrency', envConfig.cfst_select_latency_test_concurrency, qlConfig.cfst_select_latency_test_concurrency, 200);
-  mergeConfig('ip_random_source_url', envConfig.ip_random_source_url, qlConfig.ip_random_source_url, null);
-  mergeConfig('ip_random_sample_count', envConfig.ip_random_sample_count, qlConfig.ip_random_sample_count, 300);
-  mergeConfig('cfst_select_speed_test_url', envConfig.cfst_select_speed_test_url, qlConfig.cfst_select_speed_test_url, null);
 
   if (!config.ip_source_url && !config.ip_random_source_url) {
     console.error('错误: 请至少配置 IP_SOURCE_URL 或 IP_RANDOM_SOURCE_URL');
@@ -286,56 +244,72 @@ function loadConfig() {
   return config;
 }
 
-function displayConfig(config) {
-  console.log(`数据目录: ${DATA_DIR}`);
-  console.log(`速度测试 URL: ${config.cfst_select_speed_test_url ? config.cfst_select_speed_test_url : '[使用 CloudflareST 默认地址]'}`);
-  console.log(`下载速度阈值: ${config.cfst_select_download_speed_threshold_mbps} MB/s`);
-  console.log(`延迟测试阈值: ${config.cfst_select_latency_threshold} ms`);
-  console.log(`测速时长: ${config.cfst_select_speed_test_duration_s} s`);
-  console.log(`CFST 测速测试数量: ${config.cfst_select_test_count}`);
-  console.log(`最终保存优选IP数量: ${config.preferred_ip_count}`);
+function getDerivedSpeedResultsUrl(config) {
+  if (config.ip_files_base_url) {
+    return `${config.ip_files_base_url.replace(/\/$/, '')}/speed_results.txt`;
+  }
+  if (config.ip_upload_api) {
+    try {
+      const u = new URL(config.ip_upload_api);
+      const filesPath = u.pathname.replace(/^\/upload/, '/files');
+      return `${u.origin}${filesPath}/speed_results.txt`;
+    } catch (e) {
+      return null;
+    }
+  }
+  return null;
 }
 
-async function loadIpsFromUrl(urlString) {
+function displayConfig(config) {
+  console.log('========== CFST 当前运行配置 ==========');
+  console.log(`数据目录: ${DATA_DIR}`);
+  console.log(`固定 IP 来源: ${config.ip_source_url || '未定义'}`);
+  console.log(`随机采样来源: ${config.ip_random_source_url || '未定义'} (采样 ${config.ip_random_sample_count})`);
+  console.log(`测速 URL: ${config.cfst_select_speed_test_url || '[CloudflareST 默认]'}`);
+  console.log(`延迟阈值 / 并发 / 测速数 / 时长: ${config.cfst_select_latency_threshold}ms / ${config.cfst_select_latency_test_concurrency} / ${config.cfst_select_test_count} / ${config.cfst_select_speed_test_duration_s}s`);
+  console.log(`速度门槛 / 优选数 / 保底上传数: ${config.cfst_select_download_speed_threshold_mbps} MB/s / ${config.preferred_ip_count} / ${config.min_upload_ip_count}`);
+  console.log(`上传 API: ${config.ip_upload_api ? maskSensitiveUrl(config.ip_upload_api) : '未定义'}`);
+  const activeBark = (process.env.BESTIP_BARK_PUSH || process.env.BARK_PUSH || '').trim();
+  const barkType = process.env.BESTIP_BARK_PUSH ? '专用 BESTIP_BARK_PUSH' : (process.env.BARK_PUSH ? '通用 BARK_PUSH' : '未配置');
+  console.log(`Bark 推送: ${activeBark ? maskBarkPush(activeBark) : '未配置'} (${barkType})`);
+  console.log('=======================================');
+}
+
+async function loadIpsFromUrl(urlString, config = {}) {
   try {
     if (!urlString) return [];
-    const sources = urlString.split(',').map(u => u.trim()).filter(Boolean);
+    const sources = urlString.split(',').map((u) => u.trim()).filter(Boolean);
     const allIps = new Set();
 
     const parseIpsFromText = (text) => expandCidrs(
-      extractValidIpv4Candidates(text).map(candidate => candidate.includes(':') ? candidate.split(':')[0] : candidate)
+      extractValidIpv4Candidates(text).map((candidate) => (candidate.includes(':') ? candidate.split(':')[0] : candidate)),
     );
 
     for (const source of sources) {
       try {
         let foundIps = [];
-        if (source.startsWith('http://') || source.startsWith('https://')) {
-          const client = source.startsWith('https') ? https : http;
-          const data = await new Promise((resolve, reject) => {
-            client.get(source, (response) => {
-              if (response.statusCode < 200 || response.statusCode >= 300) return reject(new Error(`StatusCode: ${response.statusCode}`));
-              let responseData = '';
-              response.on('data', chunk => responseData += chunk);
-              response.on('end', () => resolve(responseData));
-            }).on('error', reject);
-          });
+        if (/^https?:\/\//i.test(source)) {
+          const fetchUrl = applyGithubProxy(source, config.github_proxy);
+          const data = await httpGetText(fetchUrl, { timeoutMs: 15000, retries: 2 });
           foundIps = parseIpsFromText(data);
+          console.log(`  ✅ 远程 URL 提取 ${foundIps.length} 个有效 IP: ${maskSensitiveUrl(source)}`);
         } else {
-          const asPath = path.isAbsolute(source) ? source : path.resolve(__dirname, source);
-          if (fs.existsSync(asPath)) {
-            const data = fs.readFileSync(asPath, 'utf8');
+          const resolved = resolveLocalFilePath(source, __dirname);
+          if (resolved) {
+            const data = fs.readFileSync(resolved, 'utf8');
             foundIps = parseIpsFromText(data);
+            console.log(`  ✅ 本地文件提取 ${foundIps.length} 个有效 IP: ${resolved}`);
           } else {
-            // 兼容直接写单个 IP（可带端口）
+            // 兼容直接写单个 IP 或 CIDR
             foundIps = parseIpsFromText(source);
             if (foundIps.length === 0) {
-              console.warn(`来源不存在且不是有效 IP，已跳过: ${source}`);
+              console.warn(`  ⚠️ 来源不存在且不是有效公网 IP，已跳过: ${source}`);
             }
           }
         }
-        foundIps.forEach(ip => allIps.add(ip));
+        foundIps.forEach((ip) => allIps.add(ip));
       } catch (e) {
-        console.warn(`获取 ${source} IP 时警告: ${e.message}`);
+        console.warn(`  ⚠️ 获取 ${maskSensitiveUrl(source)} 失败: ${formatError(e)}`);
       }
     }
     return Array.from(allIps);
@@ -352,39 +326,60 @@ function shuffleArray(array) {
 }
 
 function parseCsvResults(csvPath) {
+  if (!fs.existsSync(csvPath)) return [];
   const data = fs.readFileSync(csvPath, 'utf8');
-  const lines = data.split('\n').filter(l => l.trim() !== '');
+  const lines = data.split(/\r?\n/).filter((l) => l.trim() !== '');
   if (lines.length <= 1) return [];
   const results = [];
   for (let i = 1; i < lines.length; i++) {
     const cols = lines[i].split(',');
     if (cols.length >= 6) {
-      const ip = cols[0];
+      const ip = (cols[0] || '').trim();
+      const latency = parseFloat(cols[4]);
       const speed = parseFloat(cols[5]);
-      if (!isNaN(speed) && ip) results.push({ ip, speed });
+      if (!Number.isNaN(speed) && ip) {
+        results.push({
+          ip,
+          speed,
+          latency: Number.isFinite(latency) ? Math.round(latency) : null,
+        });
+      }
     }
   }
   return results;
 }
 
 async function saveResults(finalResults, preferredIpCount) {
-  const speedFileContent = finalResults.map(r => `${r.ip}, ${r.speed.toFixed(2)} MB/s`).join('\n');
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const speedFileContent = finalResults.map((r) => `${r.ip}, ${r.speed.toFixed(2)} MB/s`).join('\n');
   fs.writeFileSync(OUTPUT_SPEED_FILE, speedFileContent);
 
-  const ipFileContent = finalResults.map(r => r.ip).join('\n');
+  const ipFileContent = finalResults.map((r) => r.ip).join('\n');
   fs.writeFileSync(OUTPUT_IP_FILE, ipFileContent);
 
-  const preferredIps = finalResults.slice(0, preferredIpCount).map(r => r.ip).join('\n');
+  const preferredIps = finalResults.slice(0, preferredIpCount).map((r) => r.ip).join('\n');
   fs.writeFileSync(OUTPUT_PREFERRED_IP_FILE, preferredIps);
 
-  console.log(`结果文件已保存：`);
+  console.log('结果文件已保存：');
   console.log(`- ${OUTPUT_SPEED_FILE}`);
   console.log(`- ${OUTPUT_IP_FILE}`);
   console.log(`- ${OUTPUT_PREFERRED_IP_FILE}`);
 }
 
-async function runCfstResultUpload() {
-  if (!String(process.env.IP_UPLOAD_API || '').trim()) return;
+function countExistingPreferredIps() {
+  try {
+    if (!fs.existsSync(OUTPUT_PREFERRED_IP_FILE)) return 0;
+    const raw = fs.readFileSync(OUTPUT_PREFERRED_IP_FILE, 'utf8');
+    return extractValidIpv4Candidates(raw).length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+async function runCfstResultUpload(config) {
+  if (!config.ip_upload_api) {
+    return { status: '未配置上传 API', speedResultsUrl: getDerivedSpeedResultsUrl(config) };
+  }
 
   const candidates = [
     path.join(__dirname, 'inject', 'cfst_select_upload.js'),
@@ -402,23 +397,28 @@ async function runCfstResultUpload() {
         validIpsFile: OUTPUT_IP_FILE,
       });
 
-      const formatNotify = upload.formatUploadNotification;
-      if (typeof formatNotify === 'function') {
-        const notify = formatNotify(uploadResult);
-        if (notify) {
-          await sendNotification(notify.title, notify.content);
-        }
-      }
-      return;
+      const uploaded = (uploadResult && Array.isArray(uploadResult.results))
+        ? uploadResult.results.filter((item) => item.ok && item.url)
+        : [];
+      const speedItem = uploaded.find((item) => item.file === 'speed_results.txt');
+      return {
+        status: uploadResult && uploadResult.skipped ? `跳过上传 (${uploadResult.reason})` : '上传成功',
+        speedResultsUrl: (speedItem && speedItem.url) || getDerivedSpeedResultsUrl(config),
+      };
     } catch (error) {
-      console.warn(`[cfst upload] 上传失败: ${error.message}`);
-      return;
+      console.warn(`[cfst upload] 上传失败: ${formatError(error)}`);
+      return {
+        status: `上传失败 (${formatError(error)})`,
+        speedResultsUrl: getDerivedSpeedResultsUrl(config),
+      };
     }
   }
 
-  console.warn(
-    '[cfst upload] 未找到上传模块（仓库 inject/ 或 /ql/data/scripts/inject/），请先执行 task inject/ql-repo-after.js',
-  );
+  console.warn('[cfst upload] 未找到上传模块（仓库 inject/ 或 /ql/data/scripts/inject/）');
+  return {
+    status: '跳过上传（未找到 inject/cfst_select_upload.js）',
+    speedResultsUrl: getDerivedSpeedResultsUrl(config),
+  };
 }
 
 // ================================
@@ -426,113 +426,162 @@ async function runCfstResultUpload() {
 // ================================
 
 async function main() {
-  console.log('=== CloudflareSpeedTest 测速脚本开始运行（本地存储版） ===');
+  const taskStart = Date.now();
+  console.log(`=== CloudflareSpeedTest 优选脚本开始运行 (${new Date().toLocaleString()}) ===`);
 
-  const existingPath = findBinaryRecursive(__dirname, cfstCandidates);
-  if (existingPath) {
-    CFST_PATH = existingPath;
-    cfstExecutable = path.basename(existingPath);
-    console.log(`✅ 检测到已安装 CloudflareSpeedTest: ${CFST_PATH}`);
-  } else {
-    console.log(`未找到 ${cfstCandidates.join(' 或 ')}，准备自动下载...`);
-    try {
-      await downloadCFST();
-    } catch (error) {
-      console.error(`自动下载 CloudflareST 失败: ${error.message}`);
-      await sendNotification('CFST 测速失败', `自动下载 CloudflareST 失败: ${error.message}`);
+  const lock = createProcessLock(LOCK_FILE);
+  if (!lock.acquire()) {
+    return;
+  }
+
+  try {
+    console.log('正在加载配置...');
+    const config = loadConfig();
+    if (!config) return;
+    displayConfig(config);
+
+    const existingPath = findBinaryRecursive(__dirname, cfstCandidates);
+    if (existingPath) {
+      CFST_PATH = existingPath;
+      cfstExecutable = path.basename(existingPath);
+      if (os.platform() !== 'win32') {
+        try { fs.chmodSync(CFST_PATH, 0o755); } catch (e) { }
+      }
+      console.log(`✅ 检测到已安装 CloudflareSpeedTest: ${CFST_PATH}`);
+    } else {
+      console.log(`未找到 ${cfstCandidates.join(' 或 ')}，准备自动下载...`);
+      try {
+        await downloadCFST(config);
+      } catch (error) {
+        const msg = formatError(error);
+        console.error(`自动下载 CloudflareST 失败: ${msg}`);
+        await sendNotification('CFST优选失败', `自动下载 CloudflareST 失败: ${msg}`);
+        return;
+      }
+    }
+
+    console.log('\n[1/3] 获取候选 IP 列表...');
+    const ipsFull = await loadIpsFromUrl(config.ip_source_url, config);
+    let ipsToSample = config.ip_random_source_url ? await loadIpsFromUrl(config.ip_random_source_url, config) : [];
+
+    if (ipsToSample.length > config.ip_random_sample_count) {
+      console.log(`正在从采样源 (${ipsToSample.length} 个) 中随机抽取 ${config.ip_random_sample_count} 个 IP...`);
+      shuffleArray(ipsToSample);
+      ipsToSample = ipsToSample.slice(0, config.ip_random_sample_count);
+    }
+
+    const uniqueCleanIps = Array.from(new Set([...ipsFull, ...ipsToSample].map((ip) => ip.split(':')[0]).filter(Boolean)));
+    if (uniqueCleanIps.length === 0) {
+      console.error('错误：未能从任何来源获取到有效公网 IP 地址。');
+      await sendNotification('CFST优选失败', '未能从任何 URL 或本地文件获取到有效公网 IP 地址。');
       return;
     }
+
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(TEMP_IP_FILE, uniqueCleanIps.join('\n'));
+    console.log(`去重后共计 ${uniqueCleanIps.length} 个待测 IP，已写入 ${TEMP_IP_FILE}`);
+
+    if (fs.existsSync(RESULT_CSV_FILE)) {
+      try { fs.unlinkSync(RESULT_CSV_FILE); } catch (e) { }
+    }
+
+    const cfstArgs = [
+      '-f', TEMP_IP_FILE,
+      '-o', RESULT_CSV_FILE,
+      '-tl', String(config.cfst_select_latency_threshold),
+      '-sl', String(config.cfst_select_download_speed_threshold_mbps),
+      '-dn', String(config.cfst_select_test_count || Math.max(config.preferred_ip_count, 10)),
+      '-dt', String(config.cfst_select_speed_test_duration_s),
+      '-n', String(config.cfst_select_latency_test_concurrency),
+    ];
+    if (config.cfst_select_speed_test_url) {
+      cfstArgs.push('-url', config.cfst_select_speed_test_url);
+    }
+
+    console.log('\n[2/3] 开始执行 CloudflareSpeedTest...');
+    console.log(`CMD: ${cfstExecutable} ${cfstArgs.join(' ')}\n`);
+
+    try {
+      const exitCode = await spawnWithCleanOutput(CFST_PATH, cfstArgs, {
+        cwd: DATA_DIR,
+        timeoutMs: config.cfst_max_run_s * 1000,
+      });
+      console.log(`\nCloudflareST 执行完毕，退出码: ${exitCode}`);
+      if (exitCode !== 0 && !fs.existsSync(RESULT_CSV_FILE)) {
+        await sendNotification('CFST优选异常', `CloudflareST 异常退出 (code=${exitCode})，未生成测速结果。`);
+        return;
+      }
+    } catch (err) {
+      const msg = formatError(err);
+      console.error(`执行 CloudflareST 时出错: ${msg}`);
+      await sendNotification('CFST优选异常', `执行 CloudflareST 失败: ${msg}`);
+      return;
+    }
+
+    console.log('\n[3/3] 解析测速结果并落盘...');
+    const results = parseCsvResults(RESULT_CSV_FILE);
+    if (results.length === 0) {
+      console.log('未找到达标节点（result.csv 不存在或无有效记录）。');
+      await sendNotification(
+        'CFST优选失败',
+        `待测 ${uniqueCleanIps.length} 个 IP，无节点通过阈值（延迟 <= ${config.cfst_select_latency_threshold}ms，速度 >= ${config.cfst_select_download_speed_threshold_mbps} MB/s）。`,
+      );
+      return;
+    }
+
+    results.sort((a, b) => b.speed - a.speed || ((a.latency ?? 9999) - (b.latency ?? 9999)));
+    const preferredList = results.slice(0, config.preferred_ip_count);
+
+    // 保底防误覆盖保护：达标数低于保护阈值时，若本地已有可用优选池则不覆写本地，也不上传覆盖远端
+    const existingPreferredCount = countExistingPreferredIps();
+    let uploadStatus = '未配置上传 API';
+    let speedResultsUrl = getDerivedSpeedResultsUrl(config);
+
+    if (results.length < config.min_upload_ip_count) {
+      if (existingPreferredCount >= config.min_upload_ip_count) {
+        uploadStatus = config.ip_upload_api
+          ? `跳过覆盖与上传（达标 ${results.length} < 保底阈值 ${config.min_upload_ip_count}，已保留原有 ${existingPreferredCount} 个本地优选 IP）`
+          : `跳过本地覆盖（达标 ${results.length} < 保底阈值 ${config.min_upload_ip_count}，已保留原有 ${existingPreferredCount} 个本地优选 IP）`;
+        console.warn(`警告: ${uploadStatus}`);
+      } else {
+        await saveResults(results, config.preferred_ip_count);
+        uploadStatus = config.ip_upload_api
+          ? `已保存本地，跳过远端上传（达标 ${results.length} < 保底阈值 ${config.min_upload_ip_count}）`
+          : '已保存本地（未配置上传 API）';
+        if (config.ip_upload_api) console.warn(`警告: ${uploadStatus}`);
+      }
+    } else {
+      await saveResults(results, config.preferred_ip_count);
+      const uploadOutcome = await runCfstResultUpload(config);
+      uploadStatus = uploadOutcome.status;
+      speedResultsUrl = uploadOutcome.speedResultsUrl;
+    }
+
+    // 合并成一条汇总通知（推送主题与 xray 脚本明确区分）
+    const totalElapsed = formatDuration(Date.now() - taskStart);
+    const summaryLines = [
+      `总耗时: ${totalElapsed}`,
+      `统计: 待测 ${uniqueCleanIps.length} → 达标 ${results.length} → 优选 ${preferredList.length}`,
+      `同步状态: ${uploadStatus}`,
+    ];
+    if (speedResultsUrl) {
+      summaryLines.push(`详情文件: ${speedResultsUrl}`);
+    }
+    summaryLines.push('', `Top ${preferredList.length} 优选 IP:`);
+    preferredList.forEach((r, idx) => {
+      const latText = r.latency !== null ? `, ${r.latency}ms` : '';
+      summaryLines.push(`${idx + 1}. ${r.ip} (${r.speed.toFixed(2)} MB/s${latText})`);
+    });
+
+    const hasWarning = uploadStatus.includes('失败') || uploadStatus.includes('跳过');
+    const notifyTitle = hasWarning ? 'CFST优选完成(请注意同步状态)' : 'CFST优选成功';
+    const notifyParams = speedResultsUrl ? { url: speedResultsUrl } : {};
+    await sendNotification(notifyTitle, summaryLines.join('\n'), notifyParams);
+
+    console.log(`\n=== CFST 优选脚本运行结束，总耗时 ${totalElapsed} ===`);
+  } finally {
+    lock.release();
   }
-
-  console.log('正在加载配置...');
-  const config = loadConfig();
-  if (!config) return;
-  displayConfig(config);
-
-  console.log('开始获取 IP 列表...');
-  let ipsFull = await loadIpsFromUrl(config.ip_source_url);
-  let ipsToSample = config.ip_random_source_url ? await loadIpsFromUrl(config.ip_random_source_url) : [];
-
-  if (ipsToSample && ipsToSample.length > 0) {
-    const sampleCount = config.ip_random_sample_count || 300;
-    console.log(`正在从采样源中随机挑选 ${sampleCount} 个 IP...`);
-    shuffleArray(ipsToSample);
-    ipsToSample = ipsToSample.slice(0, sampleCount);
-  }
-
-  const ips = Array.from(new Set([...(ipsFull || []), ...(ipsToSample || [])]));
-  if (ips.length === 0) {
-    console.error('错误：未能从任何 URL 获取到 IP 地址，请检查网络或配置。');
-    await sendNotification('CFST 测速失败', '未能获取到任何 IP 地址。');
-    return;
-  }
-  console.log(`成功加载并去重，共计 ${ips.length} 个待测试 IP 地址。`);
-
-  const cleanIps = ips.map(ip => ip.split(':')[0]).filter(Boolean);
-  const uniqueCleanIps = Array.from(new Set(cleanIps));
-  fs.writeFileSync(TEMP_IP_FILE, uniqueCleanIps.join('\n'));
-  console.log(`已将 ${uniqueCleanIps.length} 个 IP 写入测试文件 ${TEMP_IP_FILE}`);
-
-  if (fs.existsSync(RESULT_CSV_FILE)) {
-    try { fs.unlinkSync(RESULT_CSV_FILE); } catch (e) { }
-  }
-
-  const cfstArgs = [
-    '-f', TEMP_IP_FILE,
-    '-tl', config.cfst_select_latency_threshold,
-    '-sl', config.cfst_select_download_speed_threshold_mbps,
-    '-dn', config.cfst_select_test_count || Math.max(config.preferred_ip_count, 10),
-    '-dt', config.cfst_select_speed_test_duration_s
-  ];
-
-  if (config.cfst_select_speed_test_url) cfstArgs.push('-url', config.cfst_select_speed_test_url);
-  cfstArgs.push('-n', normalizeLatencyTestConcurrency(config.cfst_select_latency_test_concurrency));
-
-  console.log(`\n============== 开始执行 CloudflareSpeedTest ==============`);
-  console.log(`CMD: ${cfstExecutable} ${cfstArgs.join(' ')}\n`);
-
-  console.log(
-    `正在运行 CloudflareST（共 ${uniqueCleanIps.length} 个 IP，可能需数分钟~半小时）...\n`,
-  );
-  try {
-    const exitCode = await spawnWithCleanOutput(CFST_PATH, cfstArgs, { cwd: DATA_DIR });
-    console.log(`\nCloudflareST 执行完毕，退出码: ${exitCode}`);
-  } catch (err) {
-    console.error(`执行 CloudflareST 时出错: ${err.message}`);
-    await sendNotification('CFST 测速异常', `执行 CloudflareST 失败: ${err.message}`);
-    return;
-  }
-
-  if (!fs.existsSync(RESULT_CSV_FILE)) {
-    console.error('未找到 result.csv，可能是没有节点达标或执行异常。');
-    await sendNotification('CFST 测速失败', '未找到 result.csv，没有符合要求（延迟/速度）的 IP。');
-    return;
-  }
-
-  console.log('开始解析 CSV 结果...');
-  const results = parseCsvResults(RESULT_CSV_FILE);
-  if (results.length === 0) {
-    console.log('从 CSV 中未能提取到任何通过阈值的节点。');
-    await sendNotification('CFST 优选失败', 'CSV 中没有节点通过速度测试阈值。');
-    return;
-  }
-
-  await saveResults(results, config.preferred_ip_count);
-  await runCfstResultUpload();
-
-  let preferredIpsContent = '';
-  try {
-    if (fs.existsSync(OUTPUT_PREFERRED_IP_FILE)) preferredIpsContent = fs.readFileSync(OUTPUT_PREFERRED_IP_FILE, 'utf8');
-  } catch (e) {
-    console.warn(`读取优选 IP 文件失败: ${e.message}`);
-  }
-
-  await sendNotification(
-    'CFST 优选成功',
-    `脚本执行完成，已优选 ${results.length} 个 IP。\n\n本地文件：${OUTPUT_PREFERRED_IP_FILE}\n\n部分优选 IP:\n${preferredIpsContent.substring(0, 500)}...`
-  );
-
-  console.log('=== 脚本成功运行结束 ===');
 }
 
 module.exports = {
@@ -546,9 +595,10 @@ module.exports = {
 };
 
 if (require.main === module) {
-  main().catch(async error => {
-    console.error(`脚本全局错误: ${error.stack}`);
-    await sendNotification('CFST 脚本崩溃', error.message);
+  main().catch(async (error) => {
+    const msg = formatError(error);
+    console.error(`脚本全局错误: ${error.stack || msg}`);
+    await sendNotification('CFST优选异常', `脚本运行异常: ${msg}`);
+    process.exitCode = 1;
   });
 }
-
