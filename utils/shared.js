@@ -4,10 +4,16 @@
 
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
 const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
 const { spawn, execFile } = require('child_process');
+
+// Node 20+/24 默认 Happy Eyeballs 单次握手超时仅 250ms，跨海高延迟/弱网环境极易误报 ETIMEDOUT + ENETUNREACH
+if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(3000);
+}
 
 // --- Constants ---
 
@@ -451,10 +457,11 @@ function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
       },
     );
 
+    const totalTimeoutMs = options.totalTimeoutMs || Math.max(timeoutMs * 2, 45000);
     const hardTimer = setTimeout(() => {
       req.destroy();
-      done(new Error(`请求超时 (${timeoutMs}ms)`));
-    }, timeoutMs + 1000);
+      done(new Error(`请求总超时 (${totalTimeoutMs}ms)`));
+    }, totalTimeoutMs);
 
     req.on('timeout', () => {
       req.destroy();
@@ -716,10 +723,11 @@ function postJsonOnce(urlStr, payload, timeoutMs = 15000) {
       },
     );
 
+    const totalTimeoutMs = options.totalTimeoutMs || Math.max(timeoutMs * 2, 45000);
     const hardTimer = setTimeout(() => {
       req.destroy();
-      done(new Error(`请求超时 (${timeoutMs}ms)`));
-    }, timeoutMs + 1000);
+      done(new Error(`请求总超时 (${totalTimeoutMs}ms)`));
+    }, totalTimeoutMs);
 
     req.on('timeout', () => {
       req.destroy();

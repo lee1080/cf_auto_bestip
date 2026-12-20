@@ -292,7 +292,14 @@ async function loadIpsFromUrl(urlString, config = {}) {
         let foundIps = [];
         if (/^https?:\/\//i.test(source)) {
           const fetchUrl = applyGithubProxy(source, config.github_proxy);
-          const rawBuf = await httpGetBuffer(fetchUrl, { timeoutMs: 25000, retries: 2 });
+          const rawBuf = await httpGetBuffer(fetchUrl, {
+            timeoutMs: 25000,
+            retries: 3,
+            retryDelayMs: 2000,
+            onRetry: (attempt, total, err) => {
+              console.warn(`  ⚠️ 获取 ${maskSensitiveUrl(source)} 第 ${attempt}/${total} 次失败 (${formatError(err)})，2s 后重试...`);
+            },
+          });
           const parsed = extractIpv4FromBuffer(rawBuf, { preferPort443: true });
           foundIps = parsed.ips;
           console.log(`  ✅ 远程 URL [${parsed.format}] 提取 ${foundIps.length} 个有效 IP: ${maskSensitiveUrl(source)}`);
