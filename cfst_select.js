@@ -11,7 +11,9 @@ const {
   loadEnvFromQingLongConfigIfNeeded,
   findBinaryRecursive,
   resolveLocalFilePath,
+  httpGetBuffer,
   httpGetText,
+  extractIpv4FromBuffer,
   sendNotification,
   expandCidrs,
   extractValidIpv4Candidates,
@@ -290,15 +292,17 @@ async function loadIpsFromUrl(urlString, config = {}) {
         let foundIps = [];
         if (/^https?:\/\//i.test(source)) {
           const fetchUrl = applyGithubProxy(source, config.github_proxy);
-          const data = await httpGetText(fetchUrl, { timeoutMs: 15000, retries: 2 });
-          foundIps = parseIpsFromText(data);
-          console.log(`  ✅ 远程 URL 提取 ${foundIps.length} 个有效 IP: ${maskSensitiveUrl(source)}`);
+          const rawBuf = await httpGetBuffer(fetchUrl, { timeoutMs: 25000, retries: 2 });
+          const parsed = extractIpv4FromBuffer(rawBuf, { preferPort443: true });
+          foundIps = parsed.ips;
+          console.log(`  ✅ 远程 URL [${parsed.format}] 提取 ${foundIps.length} 个有效 IP: ${maskSensitiveUrl(source)}`);
         } else {
           const resolved = resolveLocalFilePath(source, __dirname);
           if (resolved) {
-            const data = fs.readFileSync(resolved, 'utf8');
-            foundIps = parseIpsFromText(data);
-            console.log(`  ✅ 本地文件提取 ${foundIps.length} 个有效 IP: ${resolved}`);
+            const rawBuf = fs.readFileSync(resolved);
+            const parsed = extractIpv4FromBuffer(rawBuf, { preferPort443: true });
+            foundIps = parsed.ips;
+            console.log(`  ✅ 本地文件 [${parsed.format}] 提取 ${foundIps.length} 个有效 IP: ${resolved}`);
           } else {
             // 兼容直接写单个 IP 或 CIDR
             foundIps = parseIpsFromText(source);

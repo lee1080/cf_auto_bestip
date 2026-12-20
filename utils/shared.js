@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const https = require('https');
+const zlib = require('zlib');
 const { spawn, execFile } = require('child_process');
 
 // --- Constants ---
@@ -15,6 +16,9 @@ const DEFAULT_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const MAX_REDIRECTS = 5;
 const DEFAULT_LOCK_STALE_MS = 2 * 60 * 60 * 1000; // 2 hours
+const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024; // 50MB
+const MAX_ZIP_ENTRY_BYTES = 20 * 1024 * 1024; // 20MB
+const MAX_ZIP_TOTAL_BYTES = 100 * 1024 * 1024; // 100MB
 
 // --- Process & Signal Cleanup Registry ---
 
@@ -381,9 +385,9 @@ function resolveLocalFilePath(rawPath, baseDir = PROJECT_ROOT) {
   return null;
 }
 
-// --- Robust HTTP GET (timeout + redirects + User-Agent + retries) ---
+// --- Robust HTTP GET (Buffer + Text, timeout + redirects + User-Agent + retries) ---
 
-function httpGetTextOnce(url, options = {}, redirectCount = 0) {
+function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
   const timeoutMs = options.timeoutMs || 15000;
   const userAgent = options.userAgent || process.env.USER_AGENT || DEFAULT_USER_AGENT;
 
@@ -424,7 +428,7 @@ function httpGetTextOnce(url, options = {}, redirectCount = 0) {
           const nextUrl = new URL(res.headers.location, parsed).toString();
           clearTimeout(hardTimer);
           settled = true;
-          return httpGetTextOnce(nextUrl, options, redirectCount + 1).then(resolve, reject);
+          return httpGetBufferOnce(nextUrl, options, redirectCount + 1).then(resolve, reject);
         }
 
         if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -433,8 +437,16 @@ function httpGetTextOnce(url, options = {}, redirectCount = 0) {
         }
 
         const chunks = [];
-        res.on('data', (chunk) => chunks.push(chunk));
-        res.on('end', () => done(null, Buffer.concat(chunks).toString('utf8')));
+        let totalBytes = 0;
+        res.on('data', (chunk) => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_DOWNLOAD_BYTES) {
+            res.destroy();
+            return done(new Error(`响应体超过最大限制 (${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)}MB)`));
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => done(null, Buffer.concat(chunks)));
         res.on('error', (err) => done(new Error(`响应读取错误: ${formatError(err)}`)));
       },
     );
@@ -453,13 +465,13 @@ function httpGetTextOnce(url, options = {}, redirectCount = 0) {
   });
 }
 
-async function httpGetText(url, options = {}) {
+async function httpGetBuffer(url, options = {}) {
   const maxAttempts = Math.max(1, options.retries || 1);
   const retryDelayMs = options.retryDelayMs ?? 2000;
   let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await httpGetTextOnce(url, options, 0);
+      return await httpGetBufferOnce(url, options, 0);
     } catch (err) {
       lastError = err;
       if (attempt < maxAttempts) {
@@ -471,6 +483,184 @@ async function httpGetText(url, options = {}) {
     }
   }
   throw lastError;
+}
+
+async function httpGetText(url, options = {}) {
+  const buf = await httpGetBuffer(url, options);
+  return buf.toString('utf8');
+}
+
+// --- Pure-Node ZIP / GZIP extraction for IP sources ---
+
+function isZipBuffer(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 4 &&
+    buf[0] === 0x50 &&
+    buf[1] === 0x4b &&
+    (buf[2] === 0x03 || buf[2] === 0x05) &&
+    (buf[3] === 0x04 || buf[3] === 0x06)
+  );
+}
+
+function isGzipBuffer(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+function isReadableTextZipEntry(name) {
+  const normalized = String(name || '').replace(/\\/g, '/');
+  if (!normalized || normalized.endsWith('/')) return false;
+  if (normalized.startsWith('__MACOSX/') || normalized.includes('/__MACOSX/')) return false;
+  const base = path.posix.basename(normalized);
+  if (!base || base.startsWith('._') || base === '.DS_Store') return false;
+  const ext = path.posix.extname(base).toLowerCase();
+  return ext === '' || ['.txt', '.csv', '.list', '.ip', '.ips', '.json', '.conf', '.log', '.html', '.htm'].includes(ext);
+}
+
+function inferPortFromZipEntryName(entryName) {
+  const normalized = String(entryName || '').replace(/\\/g, '/').replace(/^\.?\/+/, '');
+  const parts = normalized.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (/^\d{1,5}$/.test(parts[i])) {
+      const p = Number(parts[i]);
+      if (p >= 1 && p <= 65535) return String(p);
+    }
+  }
+
+  const base = parts[parts.length - 1];
+  const stem = base.replace(/\.[^.]+$/, '');
+  if (/^\d{1,5}$/.test(stem)) {
+    const p = Number(stem);
+    if (p >= 1 && p <= 65535) return String(p);
+  }
+  const suffixMatch = stem.match(/[-_](\d{1,5})$/);
+  if (suffixMatch) {
+    const p = Number(suffixMatch[1]);
+    if (p >= 1 && p <= 65535) return String(p);
+  }
+  return null;
+}
+
+function parseZipTextEntries(buf) {
+  if (!isZipBuffer(buf)) return [];
+
+  const minPos = Math.max(0, buf.length - 65557);
+  let eocdOffset = -1;
+  for (let pos = buf.length - 22; pos >= minPos; pos--) {
+    if (buf.readUInt32LE(pos) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === buf.length) {
+        eocdOffset = pos;
+        break;
+      }
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('无效的 ZIP 文件（未找到 EOCD 目录尾）');
+  }
+
+  const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+  const cdSize = buf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > buf.length) {
+    throw new Error('ZIP 中央目录偏移越界');
+  }
+
+  const entries = [];
+  let offset = cdOffset;
+  let totalExtractedBytes = 0;
+
+  for (let i = 0; i < totalEntries && offset + 46 <= cdOffset + cdSize; i++) {
+    if (buf.readUInt32LE(offset) !== 0x02014b50) break;
+
+    const method = buf.readUInt16LE(offset + 10);
+    const compressedSize = buf.readUInt32LE(offset + 20);
+    const uncompressedSize = buf.readUInt32LE(offset + 24);
+    const fileNameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localHeaderOffset = buf.readUInt32LE(offset + 42);
+    const fileName = buf.subarray(offset + 46, offset + 46 + fileNameLen).toString('utf8');
+    offset += 46 + fileNameLen + extraLen + commentLen;
+
+    if (!isReadableTextZipEntry(fileName)) continue;
+    if (uncompressedSize > MAX_ZIP_ENTRY_BYTES) continue;
+    if (localHeaderOffset + 30 > buf.length || buf.readUInt32LE(localHeaderOffset) !== 0x04034b50) continue;
+
+    const lhNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+    const lhExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > buf.length) continue;
+
+    const rawSlice = buf.subarray(dataStart, dataEnd);
+    let contentBuf = null;
+    try {
+      if (method === 0) {
+        contentBuf = rawSlice;
+      } else if (method === 8) {
+        contentBuf = zlib.inflateRawSync(rawSlice, { maxOutputLength: MAX_ZIP_ENTRY_BYTES });
+      } else {
+        continue;
+      }
+    } catch (e) {
+      continue;
+    }
+
+    totalExtractedBytes += contentBuf.length;
+    if (totalExtractedBytes > MAX_ZIP_TOTAL_BYTES) {
+      console.warn('警告: ZIP 解压总大小超过安全上限 (100MB)，已停止读取剩余文件。');
+      break;
+    }
+
+    entries.push({
+      name: fileName,
+      port: inferPortFromZipEntryName(fileName),
+      text: contentBuf.toString('utf8'),
+    });
+  }
+
+  return entries;
+}
+
+function extractIpv4FromBuffer(buf, options = {}) {
+  const preferPort443 = options.preferPort443 !== false;
+  const parseText = (text) =>
+    expandCidrs(
+      extractValidIpv4Candidates(text).map((candidate) =>
+        candidate.includes(':') ? candidate.split(':')[0] : candidate,
+      ),
+    );
+
+  if (isZipBuffer(buf)) {
+    const entries = parseZipTextEntries(buf);
+    const hasPort443Entries = entries.some((e) => e.port === '443');
+    const selectedEntries =
+      preferPort443 && hasPort443Entries
+        ? entries.filter((e) => e.port === '443' || e.port === null)
+        : entries;
+
+    const ipSet = new Set();
+    for (const entry of selectedEntries) {
+      for (const ip of parseText(entry.text)) {
+        ipSet.add(ip);
+      }
+    }
+    const format =
+      preferPort443 && hasPort443Entries
+        ? `ZIP (筛选443端口, ${selectedEntries.length}/${entries.length} 个文件)`
+        : `ZIP (${entries.length} 个文件)`;
+    return { ips: Array.from(ipSet), format };
+  }
+
+  if (isGzipBuffer(buf)) {
+    const unzipped = zlib.gunzipSync(buf, { maxOutputLength: MAX_ZIP_ENTRY_BYTES }).toString('utf8');
+    return { ips: Array.from(new Set(parseText(unzipped))), format: 'GZIP' };
+  }
+
+  return { ips: Array.from(new Set(parseText(buf.toString('utf8')))), format: '文本' };
 }
 
 // --- Unified Notification (BESTIP_BARK_PUSH + QingLong sendNotify.js + BARK_PUSH fallback + notify.py) ---
@@ -819,7 +1009,13 @@ module.exports = {
   findBinaryRecursive,
   findFileUpwards,
   resolveLocalFilePath,
+  httpGetBuffer,
   httpGetText,
+  isZipBuffer,
+  isGzipBuffer,
+  inferPortFromZipEntryName,
+  parseZipTextEntries,
+  extractIpv4FromBuffer,
   sendBarkNotification,
   normalizeBarkEndpoint,
   sendNotification,

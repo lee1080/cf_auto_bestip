@@ -28,7 +28,9 @@ const {
   findBinaryRecursive,
   findFileUpwards,
   resolveLocalFilePath,
+  httpGetBuffer,
   httpGetText,
+  extractIpv4FromBuffer,
   sendNotification,
   cidrToIps,
   expandCidrs,
@@ -591,16 +593,16 @@ async function fetchIpsFromUrl(url, options = {}) {
   const maxAttempts = Math.max(1, options.retries ?? 1);
   const retryDelayMs = options.retryDelayMs ?? 2000;
   try {
-    const data = await httpGetText(url, {
-      timeoutMs: options.timeoutMs ?? 12000,
+    const rawBuf = await httpGetBuffer(url, {
+      timeoutMs: options.timeoutMs ?? 20000,
       retries: maxAttempts,
       retryDelayMs,
       onRetry: (attempt, total, err) => {
         console.warn(`  ⚠️ 获取 ${url} 失败: ${formatError(err)} (${attempt}/${total})`);
       },
     });
-    const ips = parseIpsFromText(data);
-    console.log(`   ✅ 远程 URL: ${url} -> ${ips.length} 个 IP`);
+    const { ips, format } = extractIpv4FromBuffer(rawBuf, { preferPort443: true });
+    console.log(`   ✅ 远程 URL [${format}]: ${url} -> ${ips.length} 个 IP`);
     return ips;
   } catch (err) {
     console.warn(`  ⚠️ 获取 ${url} 失败: ${formatError(err)} (${maxAttempts}/${maxAttempts})`);
@@ -619,8 +621,8 @@ function readIpsFromLocalFile(filePath, options = {}) {
       }
       return [];
     }
-    const data = fs.readFileSync(filePath, "utf8");
-    const ips = parseIpsFromText(data);
+    const rawBuf = fs.readFileSync(filePath);
+    const { ips, format } = extractIpv4FromBuffer(rawBuf, { preferPort443: true });
     if (kind === "serving") {
       if (ips.length === 0) {
         console.log(
@@ -632,7 +634,7 @@ function readIpsFromLocalFile(filePath, options = {}) {
         );
       }
     } else {
-      console.log(`   ✅ 候选池本地文件: ${filePath} -> ${ips.length} 个 IP`);
+      console.log(`   ✅ 候选池本地文件 [${format}]: ${filePath} -> ${ips.length} 个 IP`);
     }
     return ips;
   } catch (e) {
