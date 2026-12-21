@@ -723,11 +723,10 @@ function postJsonOnce(urlStr, payload, timeoutMs = 15000) {
       },
     );
 
-    const totalTimeoutMs = options.totalTimeoutMs || Math.max(timeoutMs * 2, 45000);
     const hardTimer = setTimeout(() => {
       req.destroy();
-      done(new Error(`请求总超时 (${totalTimeoutMs}ms)`));
-    }, totalTimeoutMs);
+      done(new Error(`请求总超时 (${timeoutMs + 1000}ms)`));
+    }, timeoutMs + 1000);
 
     req.on('timeout', () => {
       req.destroy();
@@ -940,11 +939,33 @@ function spawnWithCleanOutput(command, args, options = {}) {
 
   let lineBuffer = '';
   let lastEmitted = '';
+  let lastProgressTag = '';
   let timedOut = false;
 
   const emit = (raw) => {
-    const trimmed = raw.trim();
+    let trimmed = raw.trim();
     if (!trimmed) return;
+
+    // 捕获下载/延迟进度计数变化（如 "3 / 20 [---]"），仅在数字变化且不含"可用:"（即下载测速阶段）时输出一行精简进度
+    const progMatch = trimmed.match(/^(\d+)\s*\/\s*(\d+)\s*\[[↗↘↙↖↕↔_\-= ]+\](.*)$/);
+    if (progMatch) {
+      const doneCount = Number(progMatch[1]);
+      const totalCount = Number(progMatch[2]);
+      const rest = (progMatch[3] || '').trim();
+      const isLatencyBar = rest.startsWith('可用:');
+      if (!isLatencyBar && doneCount > 0 && totalCount > 0) {
+        const tag = `${doneCount}/${totalCount}`;
+        if (tag !== lastProgressTag) {
+          lastProgressTag = tag;
+          process.stdout.write(`下载测速进度: ${doneCount} / ${totalCount}\n`);
+        }
+      }
+      // 剥离进度条前缀，保留紧跟其后的阶段提示（如 "开始下载测速（...）"）
+      const afterText = rest.replace(/^可用:\s*\d*\s*/, '').trim();
+      if (!afterText) return;
+      trimmed = afterText;
+    }
+
     if (/\[[↗↘↙↖↕↔_\-= ]+\]/.test(trimmed)) return;
     if (/^\d+\s*\/\s*\d+\s*$/.test(trimmed)) return;
     if (trimmed === lastEmitted) return;
@@ -955,11 +976,11 @@ function spawnWithCleanOutput(command, args, options = {}) {
   const onData = (data) => {
     const text = data.toString();
     for (const ch of text) {
-      if (ch === '\n') {
-        emit(lineBuffer);
-        lineBuffer = '';
-      } else if (ch === '\r') {
-        lineBuffer = '';
+      if (ch === '\n' || ch === '\r') {
+        if (lineBuffer) {
+          emit(lineBuffer);
+          lineBuffer = '';
+        }
       } else {
         lineBuffer += ch;
       }

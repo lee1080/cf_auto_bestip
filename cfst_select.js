@@ -25,6 +25,7 @@ const {
   maskSensitiveUrl,
   maskBarkPush,
   applyGithubProxy,
+  toBool,
 } = require('./utils/shared');
 
 function getSelectDataPaths(dataRootDir = resolveDataDir()) {
@@ -218,20 +219,28 @@ async function downloadCFST(config = {}) {
 // 配置与辅助逻辑
 // ================================
 
+const DEFAULT_CFST_SPEED_TEST_URL = 'https://speed.cloudflare.com/__down?bytes=50000000';
+
 function loadConfig() {
   const env = process.env;
   const preferredIpCount = Math.max(1, toInt(env.PREFERRED_IP_COUNT, 10));
+  const httpingEnabled = toBool(env.CFST_SELECT_HTTPING) ?? true;
+  const rawSpeedUrl = (env.CFST_SELECT_SPEED_TEST_URL || '').trim();
+  const lossRate = toFloat(env.CFST_SELECT_LOSS_RATE, 0.25);
+
   const config = {
     ip_source_url: (env.IP_SOURCE_URL || '').trim() || null,
     ip_random_source_url: (env.IP_RANDOM_SOURCE_URL || '').trim() || null,
     ip_random_sample_count: Math.max(0, toInt(env.IP_RANDOM_SAMPLE_COUNT, 300)),
     cfst_select_latency_threshold: Math.max(1, toInt(env.CFST_SELECT_LATENCY_THRESHOLD, 500)),
+    cfst_select_loss_rate: Math.min(1, Math.max(0, lossRate)),
+    cfst_select_httping: httpingEnabled,
     cfst_select_speed_test_duration_s: Math.max(1, toInt(env.CFST_SELECT_SPEED_TEST_DURATION_S, 10)),
     cfst_select_download_speed_threshold_mbps: Math.max(0, toFloat(env.CFST_SELECT_DOWNLOAD_SPEED_THRESHOLD_MBPS, 10)),
     cfst_select_test_count: Math.max(1, toInt(env.CFST_SELECT_TEST_COUNT, 30)),
     preferred_ip_count: preferredIpCount,
     cfst_select_latency_test_concurrency: normalizeLatencyTestConcurrency(env.CFST_SELECT_LATENCY_TEST_CONCURRENCY),
-    cfst_select_speed_test_url: (env.CFST_SELECT_SPEED_TEST_URL || '').trim() || null,
+    cfst_select_speed_test_url: rawSpeedUrl || (httpingEnabled ? DEFAULT_CFST_SPEED_TEST_URL : null),
     github_proxy: (env.GITHUB_PROXY || env.github_proxy || '').trim(),
     ip_upload_api: (env.IP_UPLOAD_API || '').trim() || null,
     ip_files_base_url: (env.IP_FILES_BASE_URL || '').trim() || null,
@@ -268,6 +277,7 @@ function displayConfig(config) {
   console.log(`固定 IP 来源: ${config.ip_source_url || '未定义'}`);
   console.log(`随机采样来源: ${config.ip_random_source_url || '未定义'} (采样 ${config.ip_random_sample_count})`);
   console.log(`测速 URL: ${config.cfst_select_speed_test_url || '[CloudflareST 默认]'}`);
+  console.log(`测速模式 / 丢包上限: ${config.cfst_select_httping ? 'HTTPing' : 'TCPing'} / ${config.cfst_select_loss_rate}`);
   console.log(`延迟阈值 / 并发 / 测速数 / 时长: ${config.cfst_select_latency_threshold}ms / ${config.cfst_select_latency_test_concurrency} / ${config.cfst_select_test_count} / ${config.cfst_select_speed_test_duration_s}s`);
   console.log(`速度门槛 / 优选数 / 保底上传数: ${config.cfst_select_download_speed_threshold_mbps} MB/s / ${config.preferred_ip_count} / ${config.min_upload_ip_count}`);
   console.log(`上传 API: ${config.ip_upload_api ? maskSensitiveUrl(config.ip_upload_api) : '未定义'}`);
@@ -473,7 +483,9 @@ async function main() {
 
     console.log('\n[1/3] 获取候选 IP 列表...');
     const ipsFull = await loadIpsFromUrl(config.ip_source_url, config);
-    let ipsToSample = config.ip_random_source_url ? await loadIpsFromUrl(config.ip_random_source_url, config) : [];
+    let ipsToSample = (config.ip_random_source_url && config.ip_random_sample_count > 0)
+      ? await loadIpsFromUrl(config.ip_random_source_url, config)
+      : [];
 
     if (ipsToSample.length > config.ip_random_sample_count) {
       console.log(`正在从采样源 (${ipsToSample.length} 个) 中随机抽取 ${config.ip_random_sample_count} 个 IP...`);
@@ -500,11 +512,15 @@ async function main() {
       '-f', TEMP_IP_FILE,
       '-o', RESULT_CSV_FILE,
       '-tl', String(config.cfst_select_latency_threshold),
+      '-tlr', String(config.cfst_select_loss_rate),
       '-sl', String(config.cfst_select_download_speed_threshold_mbps),
       '-dn', String(config.cfst_select_test_count || Math.max(config.preferred_ip_count, 10)),
       '-dt', String(config.cfst_select_speed_test_duration_s),
       '-n', String(config.cfst_select_latency_test_concurrency),
     ];
+    if (config.cfst_select_httping) {
+      cfstArgs.push('-httping');
+    }
     if (config.cfst_select_speed_test_url) {
       cfstArgs.push('-url', config.cfst_select_speed_test_url);
     }

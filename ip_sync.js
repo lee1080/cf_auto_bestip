@@ -753,6 +753,8 @@ async function defaultRunCfst({
     resultCsvPath,
     "-tl",
     String(config.IP_SYNC_LATENCY_THRESHOLD),
+    "-tlr",
+    "0.25",
     "-sl",
     String(config.IP_SYNC_DOWNLOAD_SPEED_THRESHOLD_MBPS),
     "-dn",
@@ -764,7 +766,7 @@ async function defaultRunCfst({
   ];
 
   if (config.IP_SYNC_SPEED_TEST_URL) {
-    args.push("-url", config.IP_SYNC_SPEED_TEST_URL);
+    args.push("-httping", "-url", config.IP_SYNC_SPEED_TEST_URL);
   }
 
   const exitCode = await spawnWithCleanOutput(cfstBinaryPath, args, {
