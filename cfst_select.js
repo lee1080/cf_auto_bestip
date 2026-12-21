@@ -602,8 +602,8 @@ async function main() {
 
     const hasWarning = uploadStatus.includes('失败') || uploadStatus.includes('跳过');
     const notifyTitle = hasWarning ? 'CFST优选完成(请注意同步状态)' : 'CFST优选成功';
-    const notifyParams = speedResultsUrl ? { url: speedResultsUrl } : {};
-    await sendNotification(notifyTitle, summaryLines.join('\n'), notifyParams);
+    // 不传 url 参数，点击 Bark 推送直接打开消息详情而非自动跳转浏览器
+    await sendNotification(notifyTitle, summaryLines.join('\n'));
 
     console.log(`\n=== CFST 优选脚本运行结束，总耗时 ${totalElapsed} ===`);
   } finally {
