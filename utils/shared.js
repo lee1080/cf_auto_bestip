@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const net = require('net');
+const dns = require('dns');
 const http = require('http');
 const https = require('https');
 const zlib = require('zlib');
@@ -391,11 +392,151 @@ function resolveLocalFilePath(rawPath, baseDir = PROJECT_ROOT) {
   return null;
 }
 
-// --- Robust HTTP GET (Buffer + Text, timeout + redirects + User-Agent + retries) ---
+// --- Cloudflare 域名识别与优选 IP 自动兜底 ---
+
+const CLOUDFLARE_IPV4_CIDRS = [
+  '173.245.48.0/20',
+  '103.21.244.0/22',
+  '103.22.200.0/22',
+  '103.31.4.0/22',
+  '141.101.64.0/18',
+  '108.162.192.0/18',
+  '190.93.240.0/20',
+  '188.114.96.0/20',
+  '197.234.240.0/22',
+  '198.41.128.0/17',
+  '162.158.0.0/15',
+  '104.16.0.0/13',
+  '104.24.0.0/14',
+  '172.64.0.0/13',
+  '131.0.72.0/22',
+];
+
+function ipv4ToUint32(ip) {
+  const parts = String(ip).split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+}
+
+const CLOUDFLARE_PARSED_RANGES = CLOUDFLARE_IPV4_CIDRS.map((cidr) => {
+  const [ip, maskStr] = cidr.split('/');
+  const maskBits = Number(maskStr);
+  const mask = maskBits === 0 ? 0 : ((~0 << (32 - maskBits)) >>> 0);
+  return { base: (ipv4ToUint32(ip) & mask) >>> 0, mask };
+});
+
+function isCloudflareOfficialIp(ip) {
+  const num = ipv4ToUint32(ip);
+  if (num === null) return false;
+  return CLOUDFLARE_PARSED_RANGES.some((r) => ((num & r.mask) >>> 0) === r.base);
+}
+
+const cfHostnameCache = new Map();
+async function isCloudflareHostedHostname(hostname) {
+  if (!hostname || isValidIpv4(hostname)) return isCloudflareOfficialIp(hostname);
+  const key = hostname.toLowerCase();
+  if (cfHostnameCache.has(key)) return cfHostnameCache.get(key);
+
+  let isCf = false;
+  try {
+    const records = await dns.promises.lookup(key, { family: 4, all: true });
+    isCf = Array.isArray(records) && records.some((r) => isCloudflareOfficialIp(r.address));
+  } catch (e) {
+    isCf = false;
+  }
+  cfHostnameCache.set(key, isCf);
+  return isCf;
+}
+
+function extractPort443IpsFromText(text) {
+  const matches = String(text || '').match(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b/g) || [];
+  const out = [];
+  for (const m of matches) {
+    if (m.includes(':')) {
+      const [ip, port] = m.split(':');
+      if (port === '443' && isPublicIpv4(ip)) out.push(ip);
+    } else if (isPublicIpv4(m)) {
+      out.push(m);
+    }
+  }
+  return out;
+}
+
+let cachedFallbackIps = null;
+async function getCloudflareFallbackIps() {
+  if (cachedFallbackIps !== null) return cachedFallbackIps;
+
+  const ipSet = new Set();
+  const addIp = (ip) => {
+    if (isPublicIpv4(ip)) ipSet.add(ip);
+  };
+
+  // 1. 可选手动指定 CF_FETCH_IP
+  const manual = String(process.env.CF_FETCH_IP || '').trim();
+  if (manual) {
+    extractPort443IpsFromText(manual).forEach(addIp);
+  }
+
+  // 2. 优先解析用户已保活的优选域名 CF_DOMAIN（如 bestip.example.com）
+  const cfDomain = String(process.env.CF_DOMAIN || '').trim();
+  if (cfDomain && !isValidIpv4(cfDomain)) {
+    try {
+      const records = await dns.promises.lookup(cfDomain, { family: 4, all: true });
+      if (Array.isArray(records)) {
+        records.forEach((r) => addIp(r.address));
+      }
+    } catch (e) { }
+  }
+
+  // 3. 本地已有健康/优选 IP 文件（在岗 serving_ips > 优选 preferred_ips > 有效 valid_ips）
+  const dataRoot = resolveDataDir();
+  const localCandidateFiles = [
+    path.join(dataRoot, 'ip_sync', 'serving_ips.txt'),
+    '/ql/data/scripts/lee1080_cf_auto_bestip/data/ip_sync/serving_ips.txt',
+    '/ql/data/scripts/cf_auto_bestip/data/ip_sync/serving_ips.txt',
+    path.join(dataRoot, 'cfst_select', 'preferred_ips.txt'),
+    '/ql/data/scripts/lee1080_cf_auto_bestip/data/cfst_select/preferred_ips.txt',
+    '/ql/data/scripts/myjs/xray/xray_preferred_ips.txt',
+    path.join(dataRoot, 'cfst_select', 'valid_ips.txt'),
+    '/ql/data/scripts/myjs/xray/xray_valid_ips.txt',
+  ];
+
+  const seenFiles = new Set();
+  for (const fp of localCandidateFiles) {
+    const normalized = path.normalize(fp);
+    if (seenFiles.has(normalized)) continue;
+    seenFiles.add(normalized);
+    try {
+      if (fs.existsSync(normalized) && fs.statSync(normalized).isFile()) {
+        const text = fs.readFileSync(normalized, 'utf8');
+        extractPort443IpsFromText(text).forEach(addIp);
+      }
+    } catch (e) { }
+  }
+
+  cachedFallbackIps = Array.from(ipSet);
+  return cachedFallbackIps;
+}
+
+function createFixedIpLookup(targetIp) {
+  return (hostname, opts, cb) => {
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    if (opts && opts.all) {
+      return cb(null, [{ address: targetIp, family: 4 }]);
+    }
+    return cb(null, targetIp, 4);
+  };
+}
+
+// --- Robust HTTP GET (Buffer + Text, timeout + redirects + User-Agent + CF preferred-IP fallback) ---
 
 function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
   const timeoutMs = options.timeoutMs || 15000;
   const userAgent = options.userAgent || process.env.USER_AGENT || DEFAULT_USER_AGENT;
+  const overrideIp = options.overrideIp || null;
 
   return new Promise((resolve, reject) => {
     let parsed;
@@ -405,7 +546,8 @@ function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
       return reject(new Error(`无效 URL: ${url}`));
     }
 
-    const client = parsed.protocol === 'https:' ? https : http;
+    const isHttps = parsed.protocol === 'https:';
+    const client = isHttps ? https : http;
     let settled = false;
     const done = (err, val) => {
       if (settled) return;
@@ -415,49 +557,58 @@ function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
       else resolve(val);
     };
 
-    const req = client.get(
-      parsed,
-      {
-        timeout: timeoutMs,
-        headers: {
-          'User-Agent': userAgent,
-          Accept: '*/*',
-          ...(options.headers || {}),
-        },
+    const reqOpts = {
+      timeout: timeoutMs,
+      headers: {
+        'User-Agent': userAgent,
+        Accept: '*/*',
+        ...(options.headers || {}),
       },
-      (res) => {
-        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          res.resume();
-          if (redirectCount >= MAX_REDIRECTS) {
-            return done(new Error(`重定向次数超过上限 (${MAX_REDIRECTS})`));
-          }
-          const nextUrl = new URL(res.headers.location, parsed).toString();
-          clearTimeout(hardTimer);
-          settled = true;
-          return httpGetBufferOnce(nextUrl, options, redirectCount + 1).then(resolve, reject);
+    };
+
+    if (overrideIp && isHttps && (!parsed.port || parsed.port === '443')) {
+      reqOpts.lookup = createFixedIpLookup(overrideIp);
+      reqOpts.servername = parsed.hostname;
+      reqOpts.agent = false;
+      reqOpts.headers.Host = parsed.host;
+    }
+
+    const req = client.get(parsed, reqOpts, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        if (redirectCount >= MAX_REDIRECTS) {
+          return done(new Error(`重定向次数超过上限 (${MAX_REDIRECTS})`));
         }
+        const nextParsed = new URL(res.headers.location, parsed);
+        const nextOpts =
+          overrideIp && nextParsed.hostname === parsed.hostname
+            ? options
+            : { ...options, overrideIp: null };
+        clearTimeout(hardTimer);
+        settled = true;
+        return httpGetBufferOnce(nextParsed.toString(), nextOpts, redirectCount + 1).then(resolve, reject);
+      }
 
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          res.resume();
-          return done(new Error(`HTTP 状态码 ${res.statusCode}`));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        res.resume();
+        return done(new Error(`HTTP 状态码 ${res.statusCode}`));
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      res.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_DOWNLOAD_BYTES) {
+          res.destroy();
+          return done(new Error(`响应体超过最大限制 (${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)}MB)`));
         }
+        chunks.push(chunk);
+      });
+      res.on('end', () => done(null, Buffer.concat(chunks)));
+      res.on('error', (err) => done(new Error(`响应读取错误: ${formatError(err)}`)));
+    });
 
-        const chunks = [];
-        let totalBytes = 0;
-        res.on('data', (chunk) => {
-          totalBytes += chunk.length;
-          if (totalBytes > MAX_DOWNLOAD_BYTES) {
-            res.destroy();
-            return done(new Error(`响应体超过最大限制 (${Math.round(MAX_DOWNLOAD_BYTES / 1024 / 1024)}MB)`));
-          }
-          chunks.push(chunk);
-        });
-        res.on('end', () => done(null, Buffer.concat(chunks)));
-        res.on('error', (err) => done(new Error(`响应读取错误: ${formatError(err)}`)));
-      },
-    );
-
-    const totalTimeoutMs = options.totalTimeoutMs || Math.max(timeoutMs * 2, 45000);
+    const totalTimeoutMs = options.totalTimeoutMs || Math.max(timeoutMs * 2, 30000);
     const hardTimer = setTimeout(() => {
       req.destroy();
       done(new Error(`请求总超时 (${totalTimeoutMs}ms)`));
@@ -475,18 +626,72 @@ function httpGetBufferOnce(url, options = {}, redirectCount = 0) {
 async function httpGetBuffer(url, options = {}) {
   const maxAttempts = Math.max(1, options.retries || 1);
   const retryDelayMs = options.retryDelayMs ?? 2000;
+  const cfFallbackRetries = options.cfFallbackRetries ?? 3;
+  const allowCfFallback = options.cfFallback !== false;
+
+  // 第 1 次始终按原系统 DNS 直连（快速超时，避免死等拥堵默认 IP）
   let lastError;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  try {
+    const firstTimeout = Math.min(options.timeoutMs || 15000, 15000);
+    return await httpGetBufferOnce(
+      url,
+      { ...options, timeoutMs: firstTimeout, totalTimeoutMs: Math.max(firstTimeout + 5000, 20000) },
+      0,
+    );
+  } catch (err) {
+    lastError = err;
+  }
+
+  // 若直连失败且目标为 Cloudflare 托管域名，优先切换最多 3 个健康优选节点重试
+  if (allowCfFallback && cfFallbackRetries > 0) {
+    let parsed = null;
+    try { parsed = new URL(url); } catch (e) { }
+    if (parsed && parsed.protocol === 'https:' && (!parsed.port || parsed.port === '443')) {
+      const isCf = await isCloudflareHostedHostname(parsed.hostname);
+      if (isCf) {
+        const candidates = (await getCloudflareFallbackIps()).slice(0, cfFallbackRetries);
+        if (candidates.length > 0) {
+          console.warn(
+            `  ⚡ 直连 ${maskSensitiveUrl(url)} 失败 (${formatError(lastError)})，检测到 Cloudflare 域名，切换优选节点重试 (最多 ${candidates.length} 个)...`,
+          );
+          for (let i = 0; i < candidates.length; i++) {
+            const ip = candidates[i];
+            try {
+              const buf = await httpGetBufferOnce(
+                url,
+                {
+                  ...options,
+                  overrideIp: ip,
+                  timeoutMs: 15000,
+                  totalTimeoutMs: 30000,
+                },
+                0,
+              );
+              console.log(`  ✅ 通过优选节点 ${ip} 成功拉取 ${maskSensitiveUrl(url)}`);
+              return buf;
+            } catch (fbErr) {
+              lastError = fbErr;
+              console.warn(
+                `  ⚠️ 优选节点 ${ip} 第 ${i + 1}/${candidates.length} 次拉取失败 (${formatError(fbErr)})`,
+              );
+            }
+          }
+          throw lastError;
+        }
+      }
+    }
+  }
+
+  // 非 CF 域名或无可用优选节点：按原逻辑继续常规重试
+  for (let attempt = 2; attempt <= maxAttempts; attempt++) {
+    if (typeof options.onRetry === 'function') {
+      options.onRetry(attempt - 1, maxAttempts, lastError);
+    }
+    await sleep(retryDelayMs);
     try {
       return await httpGetBufferOnce(url, options, 0);
     } catch (err) {
       lastError = err;
-      if (attempt < maxAttempts) {
-        if (typeof options.onRetry === 'function') {
-          options.onRetry(attempt, maxAttempts, err);
-        }
-        await sleep(retryDelayMs);
-      }
     }
   }
   throw lastError;
@@ -1085,6 +1290,9 @@ module.exports = {
   resolveLocalFilePath,
   httpGetBuffer,
   httpGetText,
+  isCloudflareOfficialIp,
+  isCloudflareHostedHostname,
+  getCloudflareFallbackIps,
   isZipBuffer,
   isGzipBuffer,
   inferPortFromZipEntryName,
