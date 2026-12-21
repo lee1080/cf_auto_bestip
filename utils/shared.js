@@ -937,58 +937,103 @@ function spawnWithCleanOutput(command, args, options = {}) {
   });
   activeChildProcesses.add(child);
 
-  let lineBuffer = '';
-  let lastEmitted = '';
-  let lastProgressTag = '';
+  let stdoutBuffer = '';
+  let lastStdoutLine = '';
   let timedOut = false;
 
-  const emit = (raw) => {
-    let trimmed = raw.trim();
+  // 进度节流状态（防刷屏：延迟按 20% 阶梯/完成输出，下载按达标数变化或每 15s 心跳输出）
+  let lastLatencyStep = -1;
+  let lastLatencyEmitAt = 0;
+  let lastDownloadDone = -1;
+  let lastDownloadTotal = 0;
+  let lastDownloadEmitAt = 0;
+  let downloadStartAt = 0;
+
+  const emitStdoutLine = (raw) => {
+    const trimmed = raw.trim();
     if (!trimmed) return;
-
-    // 捕获下载/延迟进度计数变化（如 "3 / 20 [---]"），仅在数字变化且不含"可用:"（即下载测速阶段）时输出一行精简进度
-    const progMatch = trimmed.match(/^(\d+)\s*\/\s*(\d+)\s*\[[↗↘↙↖↕↔_\-= ]+\](.*)$/);
-    if (progMatch) {
-      const doneCount = Number(progMatch[1]);
-      const totalCount = Number(progMatch[2]);
-      const rest = (progMatch[3] || '').trim();
-      const isLatencyBar = rest.startsWith('可用:');
-      if (!isLatencyBar && doneCount > 0 && totalCount > 0) {
-        const tag = `${doneCount}/${totalCount}`;
-        if (tag !== lastProgressTag) {
-          lastProgressTag = tag;
-          process.stdout.write(`下载测速进度: ${doneCount} / ${totalCount}\n`);
-        }
-      }
-      // 剥离进度条前缀，保留紧跟其后的阶段提示（如 "开始下载测速（...）"）
-      const afterText = rest.replace(/^可用:\s*\d*\s*/, '').trim();
-      if (!afterText) return;
-      trimmed = afterText;
-    }
-
     if (/\[[↗↘↙↖↕↔_\-= ]+\]/.test(trimmed)) return;
     if (/^\d+\s*\/\s*\d+\s*$/.test(trimmed)) return;
-    if (trimmed === lastEmitted) return;
-    lastEmitted = trimmed;
+    if (trimmed === lastStdoutLine) return;
+    lastStdoutLine = trimmed;
+    if (trimmed.includes('开始下载测速')) {
+      downloadStartAt = Date.now();
+      lastDownloadDone = -1;
+      lastDownloadEmitAt = Date.now();
+    }
     process.stdout.write(trimmed + '\n');
   };
 
-  const onData = (data) => {
-    const text = data.toString();
+  child.stdout.on('data', (data) => {
+    const text = data.toString('utf8');
     for (const ch of text) {
       if (ch === '\n' || ch === '\r') {
-        if (lineBuffer) {
-          emit(lineBuffer);
-          lineBuffer = '';
+        if (stdoutBuffer) {
+          emitStdoutLine(stdoutBuffer);
+          stdoutBuffer = '';
         }
       } else {
-        lineBuffer += ch;
+        stdoutBuffer += ch;
       }
     }
-  };
+  });
 
-  child.stdout.on('data', onData);
-  child.stderr.on('data', onData);
+  // CloudflareST 的进度条通过 stderr 逐帧写入（非 TTY 管道下无 \r/\n）
+  const progressRegex = /(\d+)\s*\/\s*(\d+)\s*\[[↗↘↙↖↕↔_\-= ]+\](?:\s*(可用:\s*(\d*)))?/g;
+  child.stderr.on('data', (data) => {
+    const text = data.toString('utf8');
+    let matchedProgress = false;
+    let m;
+    progressRegex.lastIndex = 0;
+    const now = Date.now();
+
+    while ((m = progressRegex.exec(text)) !== null) {
+      matchedProgress = true;
+      const doneCount = Number(m[1]);
+      const totalCount = Number(m[2]);
+      const isLatencyBar = Boolean(m[3]);
+      const availText = (m[4] || '').trim();
+
+      if (totalCount <= 0) continue;
+
+      if (isLatencyBar) {
+        const pct = Math.min(100, Math.floor((doneCount / totalCount) * 100));
+        const step = Math.floor(pct / 20); // 每 20% 输出一次（20/40/60/80/100%）
+        const isFinished = doneCount >= totalCount;
+        const timeElapsedEnough = now - lastLatencyEmitAt >= 8000 && doneCount > 0;
+        if (isFinished || (step > lastLatencyStep && doneCount > 0) || timeElapsedEnough) {
+          if (isFinished && lastLatencyStep === 999) continue;
+          lastLatencyStep = isFinished ? 999 : Math.max(lastLatencyStep, step);
+          lastLatencyEmitAt = now;
+          const availPart = availText !== '' ? ` | 可用: ${availText}` : '';
+          process.stdout.write(`延迟测速进度: ${doneCount} / ${totalCount} (${pct}%)${availPart}\n`);
+        }
+      } else {
+        if (!downloadStartAt) downloadStartAt = now;
+        lastDownloadTotal = totalCount;
+        const pct = Math.min(100, Math.floor((doneCount / totalCount) * 100));
+        const countChanged = doneCount !== lastDownloadDone && doneCount > 0;
+        const heartbeatDue = now - lastDownloadEmitAt >= 15000;
+        if (countChanged) {
+          lastDownloadDone = doneCount;
+          lastDownloadEmitAt = now;
+          process.stdout.write(`下载测速进度: 已达标 ${doneCount} / ${totalCount} (${pct}%) [耗时 ${formatDuration(now - downloadStartAt)}]\n`);
+        } else if (heartbeatDue) {
+          lastDownloadEmitAt = now;
+          const shown = Math.max(0, lastDownloadDone);
+          process.stdout.write(`下载测速中... 已达标 ${shown} / ${totalCount} [耗时 ${formatDuration(now - downloadStartAt)}]\n`);
+        }
+      }
+    }
+
+    // 非进度条的真实 stderr 报错信息原样输出
+    if (!matchedProgress) {
+      const cleaned = text.replace(/\r/g, '\n').trim();
+      if (cleaned && !/\[[↗↘↙↖↕↔_\-= ]+\]/.test(cleaned)) {
+        process.stdout.write(cleaned + '\n');
+      }
+    }
+  });
 
   let timer = null;
   if (timeoutMs && timeoutMs > 0) {
@@ -1013,7 +1058,7 @@ function spawnWithCleanOutput(command, args, options = {}) {
     child.on('close', (code) => {
       if (timer) clearTimeout(timer);
       activeChildProcesses.delete(child);
-      if (lineBuffer.trim()) emit(lineBuffer);
+      if (stdoutBuffer.trim()) emitStdoutLine(stdoutBuffer);
       if (timedOut) {
         reject(new Error(`子进程执行超时 (${Math.round(timeoutMs / 1000)}s)`));
         return;
